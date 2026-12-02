@@ -5,7 +5,7 @@
 > 状态: Design
 > 范围: 个人自用日报；数据源为 lark-cli（飞书日历、任务、会议与纪要）、本地 Git 仓库、Claude Code / Codex / Grok 等 agent 会话，可选工作文档目录；输出 Markdown 草稿，按需发布到飞书文档或群
 > 证据: GitHub 项目调研与源码核对：today-done、ai-coding-daily-report、reportsmith、debrief、worklog、boss-ai、smart-daily-report、feishu-daily-report、lark-daily-report-skills；未做端到端实现
-> 关联: 本目录 `grok-token-economy-config-changes.md`（token 成本控制）；`coding-agent-harness-context-management-t4.md`（agent 会话结构）
+> 关联: 本目录 `grok-token-economy-config-changes.md`（token 成本控制）；wiki `coding-agent-harness-context-management-t4.md`（agent 会话结构）
 
 ---
 
