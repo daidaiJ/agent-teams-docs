@@ -1,11 +1,11 @@
 # Rivet OpenOrange 存储一致性拆解：SQLite 页协议、S3 冷层与 NFS/iSCSI 抽象
 
-> 文档版本: v1.0
+> 文档版本: v1.1
 > 日期: 2026-12-10
 > 状态: 调研稿 + 设计建议
-> 范围: 拆解 Rivet OpenOrange 如何用 SQLite 承载 Durable Object 状态、如何把页提交落到 3 副本日志并异步下沉 S3，以及把同一套不变量抽象到 NFS PVC / iSCSI 共享块设备的方案
-> 证据: 阅读 `rivet-dev/rivet`、`rivet-dev/open-orange` 源码与官方文档；代码路径基于 2026-12-10 的 `main` 分支；未做性能实测
-> 关联: [rivet-dev/open-orange](https://github.com/rivet-dev/open-orange)、[rivet-dev/rivet](https://github.com/rivet-dev/rivet)、[Rivet 3.0 / WarpDrive](https://rivet.dev/changelog/2026-10-26-introducing-rivet-3-0-preview/)、[OpenOrange 架构](https://openorange.dev/docs/architecture/)、[高密度 Agent 沙箱工作区 FUSE 存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)
+> 范围: 拆解 Rivet OpenOrange 如何用 SQLite 承载 Durable Object 状态、如何把页提交落到 3 副本日志并异步下沉 S3，以及把同一套不变量抽象到 NFS PVC / iSCSI 共享块设备的方案；附参考 just-bash 用户态 VFS 的本地存储性能与配额设计
+> 证据: 阅读 `rivet-dev/rivet`、`rivet-dev/open-orange` 源码与官方文档；参考 `vercel-labs/just-bash` 的 README、eve 沙箱文档与公开评测；代码路径基于 2026-12-10 的 `main` 分支；未做性能实测
+> 关联: [rivet-dev/open-orange](https://github.com/rivet-dev/open-orange)、[rivet-dev/rivet](https://github.com/rivet-dev/rivet)、[Rivet 3.0 / WarpDrive](https://rivet.dev/changelog/2026-10-26-introducing-rivet-3-0-preview/)、[OpenOrange 架构](https://openorange.dev/docs/architecture/)、[vercel-labs/just-bash](https://github.com/vercel-labs/just-bash)、[高密度 Agent 沙箱工作区 FUSE 存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)
 
 ---
 
@@ -257,7 +257,117 @@ FUSE 工作区、pack 提交、冷热预取的细节见 [高密度 Agent 沙箱�
 
 ---
 
-## 8. 证据与代码路径
+## 8. 参考 just-bash 的 VFS：本地存储性能与配额
+
+> 本节回答一个落地问题：借鉴 just-bash 的虚拟文件系统，用节点本地存储做热层，如何同时拿到性能、配额和可恢复性。
+
+### 8.1 定位：用户态 VFS 与沙箱边界分开
+
+just-bash 是 TypeScript 实现的进程内 shell，文件系统是用户态对象（`InMemoryFs`、`OverlayFs`、`ReadWriteFs`、`MountableFs`），命令通过 FS API 访问文件，不经过内核 VFS。它适合 agent 工具层；不可信代码的安全边界仍要交给内核 overlay / FUSE，因为任意二进制走 syscall，会绕过用户态 VFS。
+
+| 层 | 职责 | 技术 |
+|---|---|---|
+| 工具层 VFS | 路径解析、mountable、懒加载、变更 diff | just-bash 风格的用户态 FS |
+| 沙箱边界 | 任意二进制的 POSIX 语义 | 内核 overlay 或 FUSE |
+| 持久层 | 跨阶段/跨节点恢复 | S3/NFS + manifest，或 iSCSI + lease |
+
+### 8.2 可借鉴的机制
+
+| 机制 | 用途 |
+|---|---|
+| `MountableFs` | `/workspace` 可写、`/shared` 只读、`/tmp` 内存，按路径组合后端 |
+| `OverlayFs` | lower 用共享只读数据集（EROFS/镜像），upper 用本地 NVMe；读不 copy-up，写才 copy-up |
+| `ReadWriteFs` | 可信场景直接写本地目录，性能最好，但没有隔离 |
+| 懒加载 | 文件按需从 S3/NFS 拉取，不整库 hydrate |
+| 变更 diff | 拦截 `write/rm/mv/cp`，阶段结束只上传变更 |
+
+不借的部分：把语言级隔离当安全边界、用 `InMemoryFs` 存大文件、把 shell 状态当持久状态。
+
+### 8.3 推荐数据面
+
+```
+Sandbox
+  /workspace  ── overlay（默认）或 FUSE
+      ├─ lower: EROFS / 共享只读数据集
+      └─ upper: /nvme/ws/<id>   (XFS prjquota)
+
+Node agent
+  ├─ metadata SQLite（本地 NVMe，WAL）
+  ├─ quota manager（reserve/commit/reconcile）
+  ├─ async uploader（S3/NFS，manifest 提交）
+  └─ GC / eviction
+```
+
+默认走内核 overlay + 本地 NVMe + XFS 项目配额：代码最少，任意二进制都能用，性能最好。只有需要按文件拦截、懒加载、pack 小文件时，才在本地 NVMe 上再叠一层 FUSE；数据路径仍在本地，FUSE 只处理元数据和 miss。
+
+本地 NVMe 与 iSCSI 不冲突：NVMe 做热层，iSCSI/S3 做持久层；如果节点盘本身就是云硬盘，同一块盘可以兼顾，但仍需要 lease / PR fencing。不要把“本地盘”理解成“只能本地”。
+
+### 8.4 本地存储的性能优化
+
+- **NVMe + XFS**：`noatime,nodiratime,prjquota`；每个工作区一个 upper 目录和 project ID。
+- **lower 用 EROFS**：只读、压缩、共享，读不触发 copy-up；overlay 可选 `metacopy=on`，按内核版本验证。
+- **小文件打包**：1–4 MiB pack，元数据记录 `path → (pack, offset, length)`；减少 inode 和 S3 PUT。
+- **大文件分块**：4–16 MiB chunk，本地顺序写，后台 multipart 上传；不要整文件读进内存。
+- **元数据**：每个工作区或每个节点分片一个 SQLite，WAL + group commit；阶段边界做 checkpoint。
+- **FUSE 调优**：`writeback_cache`、`max_background`、`congestion_threshold`、`big_writes`；单写者场景可以开，开完必须测 mmap 和崩溃一致性。
+- **进程内 VFS**：复用 `Buffer` 切片、避免整文件拷贝、CPU 重的命令放 worker thread；页缓存设全局预算，不要每个工作区一个无界缓存。
+
+### 8.5 配额控制
+
+做两层，逻辑配额负责早拒绝，项目配额负责硬兜底：
+
+| 层 | 管什么 | 实现 |
+|---|---|---|
+| VFS 逻辑配额 | bytes、inodes、打开文件数、每租户份额 | 写前 reserve，删除/截断 release；计数放 SQLite 事务 |
+| 本地 FS 项目配额 | 物理块、inode 硬上限 | XFS `prjquota` / ext4 `prjquota`；每工作区一个 project ID |
+| cgroup v2 | IOPS、带宽、内存、进程数 | `io.max` 的 `riops/wiops/rbps/wbps`、`memory.max`、`pids.max` |
+| 节点准入 | 磁盘水位、超额分配 | watermark + 预留 + 空闲驱逐 |
+
+细节：
+
+- **先 reserve 再写**：`write(len)` 先扣配额，失败返回 `EDQUOT`；`unlink/truncate` 释放；崩溃后扫 upper 目录和项目配额对账，不能只信计数器。
+- **inode 配额**：小文件多时先耗尽 inode；pack 能显著降低 inode 压力。
+- **逻辑 vs 物理**：稀疏文件、去重、压缩会让两者不一致；对内计费用逻辑大小，对节点容量用物理大小，策略要写清楚。
+- **公平性**：按租户加权，突发额度可配置；IOPS 用 token bucket 或 cgroup，不要让一个工作区打满 NVMe。
+- **硬链接和 rename**：跨 project 的 rename 要做配额转移；硬链接要引用计数，避免重复计费。
+
+### 8.6 一致性与跨阶段恢复
+
+- **本地 NVMe 是热层，不是持久权威**。节点故障就丢；短任务直接重建，长任务在阶段边界 checkpoint 到 S3/NFS。
+- **checkpoint + manifest**：先写不可变 snapshot/pack 并校验，再原子提交 manifest（S3 条件写或 NFS 临时文件 + `rename`）；manifest 记录 `{workspace, generation, base, log_start, head, quota}`。
+- **缓存按 generation 失效**：恢复时 generation 加一，旧本地缓存全部作废，避免把上一阶段的页/目录项当成新的。
+- **配额和 manifest 同事务/同 epoch**：恢复后先对账再放流量；旧 epoch 的写拒绝。
+- **iSCSI 场景**：单写者 lease + SCSI PR 或节点隔离；不要把一个 ext4 LUN 同时挂两个节点。
+- **NFS 场景**：live SQLite 不放 NFS；NFS 只放不可变 pack/snapshot 和 manifest。
+
+### 8.7 路线对比与落地顺序
+
+| 方案 | 任意二进制 | 性能 | 配额 | 复杂度 | 适用 |
+|---|---|---|---|---|---|
+| 进程内 VFS（just-bash 风格） | 否 | 最高（无 syscall） | VFS 逻辑配额 | 中 | agent 工具层、JS/TS 运行时 |
+| 内核 overlay + 本地 FS | 是 | 最高 | 项目配额 | 低 | 默认容器沙箱 |
+| FUSE + 本地 NVMe | 是 | 中高，需调优 | VFS + 项目配额 | 高 | 需要按文件拦截/懒加载 |
+| NFS/iSCSI 直挂 | 是 | 取决于网络/SAN | 服务端配额 | 低 | 共享工作区、低 IOPS |
+
+落地顺序：
+
+1. 先做本地 NVMe + overlay + XFS 项目配额，量 baseline：小文件 IOPS、大文件吞吐、元数据 p99、配额拒绝延迟、S3 同步 lag。
+2. 加 node agent：配额预留/对账、元数据 SQLite、异步 S3/NFS、manifest、GC。
+3. 小文件或 S3 PUT 成为瓶颈时，再加 pack/chunk 层；本地路径保持文件系统，不把热数据塞 SQLite BLOB。
+4. 需要懒加载或按文件拦截时，再加 FUSE；先保证本地命中率，miss 才走远端。
+5. 需要跨节点恢复时，再引入 iSCSI + lease/PR 或 3 副本日志；单块本地盘给不了跨节点强一致。
+
+### 8.8 风险
+
+- 用户态 VFS 不是安全边界：任意二进制走内核 syscall，会绕过路径检查和配额；不可信代码必须靠 mount namespace、overlay/FUSE、项目配额和 cgroup 兜底。
+- FUSE 有死锁、递归挂载和内核版本兼容风险；开 `writeback_cache` 后要专门测 mmap 与崩溃一致性。
+- 配额计数会漂移：稀疏文件、去重、压缩、硬链接、跨 project rename 都会影响对账；必须定期和项目配额对账。
+- 本地 NVMe 故障会丢热层数据；短任务重建，长任务依赖 checkpoint。
+- NFS 上跑 live SQLite 的锁、fsync、缓存语义都不可靠；NFS 只放不可变对象。
+
+---
+
+## 9. 证据与代码路径
 
 - Rivet 3.0 / WarpDrive 官方说明：<https://rivet.dev/changelog/2026-10-26-introducing-rivet-3-0-preview/>
 - OpenOrange 架构：<https://openorange.dev/docs/architecture/>
@@ -268,13 +378,16 @@ FUSE 工作区、pack 提交、冷热预取的细节见 [高密度 Agent 沙箱�
 - cold store / SlateDB：`engine/packages/depot-worker/src/tablet_maintainer_machine/executor/cold_store.rs`
 - checkpoint cut 与 `TailUnproven`：`engine/packages/depot-worker/src/tablet_maintainer_machine/state/checkpoints.rs`
 - OpenOrange storage model：`docs-internal/specs/open-orange.md`
+- just-bash 仓库：<https://github.com/vercel-labs/just-bash>
+- just-bash 在 eve 中的沙箱说明：<https://eve.dev/docs/sandbox/just-bash>
 - SQLite over network 的官方警告：<https://www.sqlite.org/useovernet.html>
 
 ---
 
-## 9. 未验证与限制
+## 10. 未验证与限制
 
 - 未做性能实测；文中延迟、密度、RTO 均为机制推导或量级判断，不是 benchmark 结果。
 - SCSI-3 PR 的可用性取决于 SAN、multipathd 和内核；虚拟化/云盘 iSCSI 目标经常不支持，落地前必须验证。
 - NFS 的 `fsync` 持久性取决于 export 配置（`sync`/`async`）；`noac`/`actimeo=0` 会影响性能。
 - 代码路径基于 2026-12-10 的 `main` 分支；Rivet 仍在快速迭代，接口和实现可能变化。
+- just-bash 的能力边界来自其 README、eve 文档和第三方评测；具体命令集、FS 后端行为和配额能力以实际版本为准。
