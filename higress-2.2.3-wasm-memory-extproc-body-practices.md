@@ -331,7 +331,7 @@ use_default_response_attributes: true   # 生产高并发推荐；不缓冲流�
 # 需要完整 messages/answer 时才用 use_default_attributes: true
 ```
 
-注意：`ai-statistics` 当前指标是 **counter**，代码里还有 `TODO: add more metrics in Gauge and Histogram format`。要看输入/输出 token 分布、TTFT 分布，有两个选择：
+注意：`ai-statistics` 当前指标是 **counter**，代码里还有 `TODO: add more metrics in Gauge and Histogram format`。上游 #4446 已经提出原生 Histogram + In-flight Gauge 的增量方案（见 3.7）；在它落地前，要看输入/输出 token 分布、TTFT 分布，有两个选择：
 
 1. 把 `ai_log` 落到 Loki/ClickHouse/ES，用日志做 histogram/quantile；
 2. 扩展 `ai-statistics` 或另写一个 WASM 插件，输出 Prometheus histogram。
@@ -344,7 +344,91 @@ use_default_response_attributes: true   # 生产高并发推荐；不缓冲流�
 - 告警：TTFT P95 超阈值、错误率突增、429 突增、waiting queue 持续高位、TPS 明显下降、单 model token 成本异常。
 - 基数：model 维度做白名单/归并；不要把 prompt/request id 放进指标标签。
 
-### 3.7 配置骨架
+### 3.7 上游提案 #4446：原生 Histogram + In-flight Gauge
+
+> 提案：[higress-group/higress#4446](https://github.com/higress-group/higress/issues/4446)
+> 状态：open Proposal；截至 2026-12-12 没有关联 Design、TASK 或 PR，按 `AGENTS.md` 的 issue-spec 门禁尚未进入实现。
+
+#### 3.7.1 要解决的问题
+
+当前 `ai-statistics` 的 TTFT 和总时长只有“累计值 + 计数”两个 counter：`llm_first_token_duration`、`llm_service_duration`、`llm_stream_duration_count`、`llm_duration_count`。这能算平均值和速率，但没有原生 P50/P95/P99 分布，也没有“当前有多少 AI 请求正在处理”的瞬时值。
+
+#4446 的目标是加三个原生指标，同时保持现有 counter 的名称和更新行为不变：
+
+| 新指标 | 类型 | 单位 | 说明 |
+|---|---|---|---|
+| `llm_first_token_duration_histogram` | Histogram | 毫秒 | 每个流式响应记录一次 TTFT |
+| `llm_service_duration_histogram` | Histogram | 毫秒 | 流式/非流式响应各记录一次总时长 |
+| `llm_in_flight_requests` | Gauge | 请求数 | 当前已进入插件、尚未结束的 AI 请求 |
+
+指标名继续复用现有的 `route.<route>.upstream.<cluster>.model.<model>.consumer.<consumer>.metric.<name>` 布局，维度仍是 route / cluster / model / consumer，不引入自定义 label。
+
+#### 3.7.2 生命周期与边界
+
+#4446 对 Gauge 的配对要求很严格：
+
+1. 请求解析出 model、拿到完整 metric 维度后，定义或复用对应 Gauge，`+1`，并在请求 context 记下“已加”标记和 Gauge handle。
+2. 正常完成、流式完成、错误、local reply、客户端 abort，都统一在 `ProcessStreamDone` 里 `-1`。这个回调在 HTTP context 销毁前执行，是可靠的最终扣减点。
+3. 只有真正加过的请求才扣减；被 path 规则跳过、没走到加点的请求不扣减，避免 Gauge 变成负数。
+4. 每个请求最多加一次、最多减一次；需要幂等标记，防止重复回调导致多减。
+5. Histogram 只在有观测值时记录：非流式请求只记总时长，不记 TTFT；流式请求在首个有效 token 时记 TTFT，在结束时记总时长。
+
+提案明确保留现有 counter：同一请求序列下，`llm_first_token_duration`、`llm_service_duration`、`llm_stream_duration_count`、`llm_duration_count` 的名称和值不变。新指标用独立后缀，避免 Envoy 把同一个名字定义成两种 metric 类型。
+
+#### 3.7.3 实现要点
+
+当前固定的 SDK 已经具备所需 host call：
+
+```go
+gauge := proxywasm.DefineGaugeMetric(name)
+gauge.Add(1)
+gauge.Add(-1)
+
+hist := proxywasm.DefineHistogramMetric(name)
+hist.Record(value) // uint64
+```
+
+实现时建议：
+
+- `AIStatisticsConfig` 增加 `gaugeMetrics map[string]proxywasm.MetricGauge` 和 `histogramMetrics map[string]proxywasm.MetricHistogram`，与现有 `counterMetrics` 一样按生成后的指标名缓存。
+- 增加 `addGauge`、`recordHistogram` 之类的 helper；metric 定义/更新失败要留在现有的 observability fail-open 边界内，不能影响请求/响应 Body。
+- `DefineHistogramMetric` 只定义名字，不定义 bucket。Envoy 的 bucket 通过 bootstrap 的 `stats_config.histogram_bucket_settings` 按指标名配置；不配置时使用 Envoy 默认 bucket。TTFT、总时长、token 数、TPS 的建议 bucket 不同，需要分别配。
+- 单位要和现有 counter 对齐：#4446 用毫秒；如果下游按 Prometheus 惯例想要秒，可以在指标名上写 `_milliseconds`，或用 recording rule 转成秒，避免“名字是秒、值是毫秒”的歧义。
+- TPS 是小数，而 `MetricHistogram.Record` 只接受 `uint64`；后续如果加 TPS histogram，需要放大成整数（例如 milli-TPS）并在文档里写清楚。
+- Gauge 只有 `Add(int64)`，没有 CAS；并发请求各自加/减自己的 1，最终值由 Envoy 线程本地聚合，不能把它当强一致队列长度。
+- 新 histogram 会让 series 数量按“维度组合 × bucket 数”增长；model 维度必须先做基数控制，长尾归并到 `other`。
+
+#### 3.7.4 验证计划
+
+#4446 的验收标准可以直接作为实现后的测试矩阵：
+
+- 现有 counter 名称和值在相同请求/响应序列下不变。
+- 流式响应：一条 TTFT histogram 观测 + 一条总时长 histogram 观测。
+- 非流式响应：一条总时长 histogram 观测，零条 TTFT 观测。
+- 每个合格请求 Gauge `+1` 一次，stream 完成 `-1` 一次；错误、local reply、abort 不遗留、不多减。
+- 被 path 规则跳过的请求不产生 Gauge 增减和 histogram 观测。
+- 并发请求下 Gauge 最终回到 0；metric handle 按名称缓存，不重复定义。
+- 新指标仍只使用 route/cluster/model/consumer 维度，不引入 session ID 或用户自定义值。
+
+#### 3.7.5 与 #4553 的关系
+
+#4446 是“先加 latency histogram + in-flight gauge”的聚焦增量；更大的 [#4553](https://github.com/higress-group/higress/issues/4553) 提案要统一 GenAI telemetry 与 cost/budget 语义，定义共享的 model / route / consumer / token / cache / retry / cost 上下文，并要求 `ai-statistics` 输出 Counter + Histogram + Gauge。两个提案都还是 open Proposal；#4446 的指标设计应作为 #4553 共享 contract 的一个子集，避免后面重复改名。
+
+#### 3.7.6 在 #4446 之上继续细化
+
+如果目标是“把监控粒度细化”，可以在 #4446 之后追加：
+
+| 类型 | 指标 | 说明 |
+|---|---|---|
+| Histogram | `llm_tps` | 输出 token / 生成时长；小数放大成整数 |
+| Histogram | `llm_input_tokens` / `llm_output_tokens` | token 分布；优先 usage，缺失才 tokenizer |
+| Histogram | `llm_request_bytes` / `llm_response_bytes` | 带宽分布；也可继续用 access log |
+| Counter | `llm_errors_total{model,status,error_code}` | 错误码分布；错误码要映射成有限枚举 |
+| Gauge | `llm_in_flight_requests{model,route,consumer}` | 网关侧并发；模型侧排队仍取 vLLM `num_requests_waiting` |
+
+这些扩展要单独走 Design/TASK，不建议和 #4446 的“最小可用”范围混在一个 PR 里。
+
+### 3.8 配置骨架
 
 下面只给 `ExternalProcessor` 的核心字段，实际通过 `EnvoyFilter` 插入到 HTTP filter chain（`INSERT_BEFORE` `envoy.filters.http.router`）。cluster 必须是 HTTP/2，并且要避免 ext_proc 的 gRPC 流量再次经过同一个 ext_proc filter（否则会递归）。
 
@@ -388,7 +472,7 @@ load_assignment:
 
 如果只观察 header，把 `request_body_mode` / `response_body_mode` 设为 `NONE`，开销会小一个量级。只有确实需要 Body 时才用 `STREAMED`。
 
-### 3.8 运维注意
+### 3.9 运维注意
 
 - **采样与路由范围：** ext_proc 没有内置的 `filter_enabled` 采样字段；用 `ExtProcPerRoute.disabled` 把不需要的路由排除，或在处理器侧按 trace/header 采样。不要全站全量开 Body。
 - **流控：** observability 模式没有背压，处理器必须自己快速消费或丢弃；处理器慢会堆积 gRPC stream 和内存。给处理器设置并发/队列上限。
@@ -397,7 +481,7 @@ load_assignment:
 - **失败语义：** 只读场景建议 `failure_mode_allow: true`；即使处理器挂了，业务也不应失败。需要验证处理器不可用时 P99 和错误率不变。
 - **gRPC 服务自身：** 不要让它经过同一个 ext_proc filter；用独立 listener/port 或路由排除。
 
-### 3.9 方案对比
+### 3.10 方案对比
 
 | 方案 | 能看到 Body | 能改写 | 能阻塞/拒绝 | 额外网络 hop | 适用 |
 |---|---|---|---|---|---|
@@ -667,6 +751,10 @@ func (f *filter) DecodeData(buffer api.BufferInstance, endStream bool) api.Statu
 - [ ] token 来源有 `usage` / `tokenizer` 标记；没有 usage 的供应商有明确估算策略。
 - [ ] 流式 200 后报错能通过 SSE error 事件计入错误率，而不是只看 HTTP 状态码。
 - [ ] 输入/输出 token、TTFT、TPS 的分布有直方图或明细日志；只有 counter 时明确只能看均值/速率。
+- [ ] 若按 #4446 实现：流式请求各产生一条 TTFT/总时长 histogram 观测；非流式只产生总时长观测；in-flight Gauge 在正常/错误/local reply/abort 路径都只减一次。
+- [ ] histogram bucket 已在 Envoy `stats_config.histogram_bucket_settings` 配置，且指标名/单位（毫秒或秒）没有歧义。
+- [ ] 新 histogram/gauge 与现有 counter 不重名；同一指标名没有被定义成两种 metric 类型。
+- [ ] 新 histogram 的 series 数量（维度组合 × bucket 数）经过基数评估，model 长尾已归并。
 - [ ] 排队数区分“网关 in-flight”和“模型服务 waiting queue”；后者来自 vLLM/TGI 指标。
 - [ ] ext_proc 只读采集有采样、并发上限和 stream 状态 TTL；处理器异常不会反向影响业务。
 - [ ] model 标签做了基数控制，没有把 prompt/request id/user id 放进指标标签。
@@ -681,6 +769,10 @@ func (f *filter) DecodeData(buffer api.BufferInstance, endStream bool) api.Statu
   https://github.com/higress-group/higress/issues/3920
 - Higress #4032：2.2.3 active/created VM 数量与预期不符
   https://github.com/higress-group/higress/issues/4032
+- Higress #4446：ai-statistics 原生 TTFT/服务时长 Histogram 与 in-flight Gauge（open Proposal）
+  https://github.com/higress-group/higress/issues/4446
+- Higress #4553：统一 GenAI telemetry 与 cost/budget 语义（open Proposal）
+  https://github.com/higress-group/higress/issues/4553
 - Higress #5344：按模块摘要设置 `vm_id`，让多个 WasmPlugin CR 共享 VM
   https://github.com/higress-group/higress/issues/5344
 - Higress #3917：MCP 大响应导致 Envoy anonymous RSS 增长
@@ -737,4 +829,6 @@ func (f *filter) DecodeData(buffer api.BufferInstance, endStream bool) api.Statu
 - 2.2.3 在具体业务 Body 大小/并发下的峰值内存，需要在目标集群压测。
 - #4032 的 32 vs 24 的精确解释，上游没有给出结论；本文只把它当作容量规划案例。
 - #5377 在 2.2.3 上的复现情况；上游是在 2.2.5/main 上确认的，2.2.3 使用同一 host 代码路径，但未在本环境实测。
+- #4446 / #4553 的审批与实现状态截至 2026-12-12：两者都是 open Proposal，没有关联 Design/TASK/PR；本文只整理提案内容，没有修改 `ai-statistics` 代码。
+- Envoy histogram 的实际 bucket 导出效果取决于目标网关的 `stats_config.histogram_bucket_settings` 和 stats sink；本文未在目标集群验证 P50/P95/P99 的精度。
 - ext_proc observability 模式在 Higress 默认 Helm 安装中的实际启用路径，需要用目标版本的 `config_dump` 验证；本文只确认了 Envoy 构建和 EnvoyFilter 能力。
