@@ -1,8 +1,8 @@
 # Higress v2.1.9 AI 网关插件内存问题、golang-filter 与 ext_proc 迁移决策
 
-> 文档版本: v1.0
-> 日期: 2026-12-12
-> 状态: 源码核对 + 上游 issue/竞品调研
+> 文档版本: v1.4
+> 日期: 2026-12-12（2026-12-21 补充第 12 节 WAMR AOT 实测与压测矩阵、12.7 Ubuntu 节点四方案 POC 实测、12.8 长上下文 5M/10M/20M 大 Body 实测、12.9 Envoy 观测模式替换、12.10 社区方案、12.11 WAMR 2.4.4–2.4.6 升级验证与 key-auth 大 Body 对比、第 13 节社区治理方案收益矩阵与分场景推荐）
+> 状态: 源码核对 + 上游 issue/竞品调研 + 远程节点实测 + 方案矩阵评估（13.2 先验评分已按 12.7 POC 结果校准备注）
 > 适用范围: Higress v2.1.9（Istio 1.19 / Envoy 1.27）、WasmPlugin、golang-filter、ext_proc
 > 关联文档: [Higress 2.2.3：WASM 内存遗留问题、只读 ext_proc 与 Body 改写插件实践](./higress-2.2.3-wasm-memory-extproc-body-practices.md)
 > 说明: 未在真实生产集群压测的结论会标注“需实测”；issue 状态为 2026-12-12 调研快照，后续可能变化。
@@ -607,3 +607,565 @@ Envoy (Higress)
 - ext_proc `observability_mode` 在高 QPS SSE 下的 flow control 表现；Envoy 1.36 的 proto 已警告流控未就绪，需实测服务和 Envoy 的队列/内存。
 - 各 issue 的当前状态；本文档为 2026-12-12 快照，带 `*` 的条目未逐条复核。
 - 2.2.3 的 VM 回收补丁在“长 SSE + 频繁配置更新”组合下的实际 RSS 回落效果；需结合关联文档的验收清单实测。
+
+---
+
+## 12. WAMR AOT 迁移、pilot 透传与四方案压测矩阵（2026-12-21 实测补充）
+
+### 12.1 结论摘要
+
+- **v2.1.9 网关镜像自带 `envoy.wasm.runtime.wamr`。** 启动日志列出 `envoy.wasm.runtime.null, envoy.wasm.runtime.v8, envoy.wasm.runtime.wamr`，无需仅为“运行时存在”重编 Envoy。
+- **v2.1.9 镜像里的 WAMR 是 2.0.0，不是最新版。** Envoy 构建链为：`istio/proxy@ced6d816` → `higress-group/envoy@a2c5a079` → `bazel/repository_locations.bzl` 中 `com_github_wamr = WAMR-2.0.0`；`higress-group/proxy-wasm-cpp-host@cde187ac`。2.2.0/2.2.3/2.2.5/2.2.8 的 proxy 子模块提交反查也指向同一 Envoy SHA 和 WAMR-2.0.0。
+- **Higress Istio fork 已经有 WAMR AOT 探测的半成品代码，但没有接入 xDS 转换链路。** `higress-group/istio@3a661d92` 的 `pkg/wasm/convert.go` 定义了 `wamrRuntime = "envoy.wasm.runtime.wamr"`、`wamrAotPrefix = "wamr-aot-"`、`wamrAot = "wamr-aot"`、`wamrAotMaxVersion = "2.1.0"` 和 `containsWamrAotInCustomSection()`；该函数只被 `convert_test.go` 引用，生产路径 `convertWasmConfigFromRemoteToLocal()` 没有调用它，也没有写 `vm.Runtime` / `vm.AllowPrecompiled`。因此 **pilot 需要补的是“检测到 AOT section 后透传 runtime + allow_precompiled”**，而不是从零实现 AOT 识别。
+- **v2.1.9 现有镜像可以跑 WAMR AOT，关键在 wamrc 产物而不是 C API 符号。** 镜像内 WAMR 2.0.0 已带 `wasm_runtime_quick_invoke_c_api_native`。此前 `missing native symbol`/SIGSEGV 的根因是 wamrc 2.0.0 官方产物内置 WASI native 符号，把 `wasi_snapshot_preview1.*` 编译成 native-signature direct call，与 Envoy 侧 wasm-c-api lambda 绑定 ABI 不匹配（WAMR issue #4539 同类现象）。用去掉 WASI 内置符号的 wamrc（`wamrc-nowasi`）+ `--invoke-c-api-import` 编译、再追加 `wamr-aot` custom section，原镜像即可加载 AOT：`key-auth` 18 VM active / `crash_total=0`，`ai-statistics` 小请求 200。**无需为补 C API 重建镜像。** 社区官方 recipe 见 Higress 官方 WAMR 文章（`wamrc --invoke-c-api-import` → `append_aot_to_wasm.py` → `runtime: wamr` + `allow_precompiled: true`）。
+- **但 WAMR 2.0.0 对 Go wasm（BigGo）大 Body 有硬伤。** 同一 `ai-statistics.wasm` 在 WAMR 下：请求体 ≤896KiB 正常 200；≥1MiB 时 Go 运行时堆增长触发 `memory.grow`，与 WAMR app heap（EMS）冲突，日志 `[GC_ERROR]Heap is corrupted, heap migrate failed`、`Error: app heap is corrupted ... export malloc/free`，随后 Go 运行时 `runtime: out of memory: cannot allocate 4194304-byte block (4030464 in use)`。**JIT 模式**下表现为可捕获 wasm trap（`Exception: unreachable`），请求 503、进程存活；**AOT 模式**下 Go fatal 路径在 AOT 生成的原生代码中触发宿主 SIGSEGV（gdb：`Thread 38 "wrk:worker_15" received signal SIGSEGV`，rip `0x401b4d76`，调用栈含 `runtime.fatalthrow`/`switchToCrashStack0`），整个 Envoy 进程 exit 139。5/10/20MiB 长上下文场景因此无法在存量 2.1.9 WAMR 上取得压测数据；升级 WAMR 2.4.4/2.4.5/2.4.6 已验证不能修复该冲突（见 12.11），需 patch WAMR/关闭 app heap 或改插件编译方式（导出 malloc/free、TinyGo，待验证）。
+- **WAMR 解释器模式可用，但启动慢。** 同一镜像里把 runtime 设为 `envoy.wasm.runtime.wamr` 并加载普通 `.wasm`（不启用 AOT），`key-auth`/`bot-detect` 都能正常初始化并提供服务；但独立测试中 18 个 VM 的启动约 16.8–19.5 秒，V8 约 1.36 秒，对滚动重启和 HPA 扩容是明显代价。
+- **压测目标：** 以 `ai-proxy` 和 `ai-statistics` 两个核心插件为对象，横向比较 **Wasm(V8) / WAMR AOT / golang-filter / ext_proc** 四种承载方式，重点观察线性内存不归还、GC 后 RSS 不回落、SSE/Body 累积、VM 重建和长连接代际滞留等病态 case。矩阵见 12.4。
+
+### 12.2 v2.1.9 实测记录（Ubuntu 24.04 + Docker，standalone Envoy）
+
+**测试对象**
+
+- 镜像：`higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/gateway:2.1.9`
+- Envoy：`1.27.7`，版本字符串 SCM 为 `istio/proxy@ced6d816`
+- 插件：`plugins/key-auth:2.0.0`（Go）、`plugins/bot-detect:2.0.0`（C++ 风格 wasm 模块）
+- 节点：Ubuntu 24.04 测试机（`10.254.254.105`），Docker 运行；使用静态 bootstrap 配置直接启动镜像内的 `envoy`，未接 Higress 控制面 xDS
+
+**配置切换点（Envoy 层）**
+
+```yaml
+# http_filters 中的 envoy.filters.http.wasm 片段
+config:
+  name: <plugin-name>
+  root_id: <plugin-name>
+  vm_config:
+    runtime: envoy.wasm.runtime.wamr        # 原默认：envoy.wasm.runtime.v8（省略 runtime 时按编译顺序选 V8）
+    code:
+      local:
+        filename: /path/plugin.aot.wasm     # AOT 产物：wasm + 追加的 AOT 自定义 section
+    allow_precompiled: true                 # 允许从自定义 section 取预编译 AOT
+```
+
+**AOT 工具链与版本约束**
+
+| 工具 | 结果 |
+|---|---|
+| `wamrc 2.4.6`（WAMR 2.4.6） | 追加后加载报 `AOT module load failed: unknown binary version`；AOT 文件头版本 `05`，与 2.0.0 运行时不兼容 |
+| `wamrc 1.2.2`（WAMR 1.2.2） | 追加后加载报 `AOT module load failed: unexpect end`；AOT 文件头版本 `03`，布局与 2.0.0 不匹配 |
+| `wamrc 2.0.0`（`--invoke-c-api-import`） | 与镜像内 WAMR-2.0.0 文件格式匹配，能进 AOT 加载路径；但当前镜像在实例化时崩溃或缺少 native symbol |
+| 纯 `.aot` 文件（不追加进 wasm） | 被 proxy-wasm host 的 wasm 解析阶段拒绝：`Failed to parse corrupted Wasm module`。必须使用 `.aot.wasm`（wasm 模块 + 追加 section） |
+
+`wamrc 2.0.0` 的 `--invoke-c-api-import` 在帮助信息里不一定显眼，但源码 `wamr-compiler/main.c` 中存在且实测被接受。追加脚本使用 WAMR 仓库 `test-tools/append-aot-to-wasm/append_aot_to_wasm.py`，生成的 custom section 名为 `wamr-aot`；镜像内 `proxy-wasm-cpp-host` 的 `getPrecompiledSectionName()` 返回的就是 `"wamr-aot"`，加载时按 `precompiled[0]` 读取 padding 长度并跳过 padding。
+
+命令示例（与镜像内 WAMR-2.0.0 对应）：
+
+```bash
+wamrc --invoke-c-api-import -o plugin.aot plugin.wasm
+python3 append_aot_to_wasm.py --aot plugin.aot --wasm plugin.wasm -o plugin.aot.wasm
+```
+
+**实测现象**
+
+| 用例 | 运行时/文件 | 启动 | 运行时统计 | 结果 |
+|---|---|---|---|---|
+| V8 + 原始 wasm | `v8` + `key-auth.wasm` / `bot-detect.wasm` | ~1.36 s | `wasm.envoy.wasm.runtime.v8.active=18`、`created=19` | 正常启动并处理请求 |
+| WAMR 解释器 + 原始 wasm | `wamr` + `key-auth.wasm` / `bot-detect.wasm` | ~16.8–19.5 s | `wasm.envoy.wasm.runtime.wamr.active=18`、`created=19` | 正常启动并处理请求；启动慢约一个数量级 |
+| WAMR AOT + 追加 `.aot.wasm` | `wamr` + `key-auth-200.aot.wasm` / `bot-detect-200.aot.wasm`，`allow_precompiled: true` | 约 1–2 s 内退出 | 无 | Go 与 C++ 风格插件均 `139`（SIGSEGV）；`--concurrency 1` 仍复现；日志停在配置加载后、无 WAMR 错误行 |
+| WAMR AOT + `--xip` | `wamr` + 间接模式 AOT | 启动报错退出 | 无 | 默认 size-level 报 `relocation truncated to fit R_X86_64_PC32 failed`；`--size-level=0` 仍 `139` |
+| WAMR AOT + `--invoke-c-api-import --xip --size-level=0` | `wamr` + AOT | 启动报错退出 | 无 | `AOT module load failed: missing native symbol: wasm_runtime_quick_invoke_c_api` |
+
+说明：`active=18` 是该测试机 CPU 下 Envoy 默认 worker 数，不代表生产固定值；数字用于对比 V8/WAMR 同环境差异。standalone 测试验证了运行时与 AOT 加载链路，不代表完整 Higress 控制面路径已跑通。
+
+**AOT 根因与修复（结论更正，2026-12-21 晚）**
+
+上表 AOT 失败行是使用「官方 wamrc 2.0.0 + 未打补丁 wasm」的旧结果。gdb 定位显示：`wasi_snapshot_preview1.*` 导入被编成 native-signature direct call（`func_ptrs[idx](exec_env, ...)`，`aot_emit_function.c`），而 Envoy 2.1.9 的 wasm-c-api host 绑定期望 `(env, wasm_val_vec_t*, wasm_val_vec_t*)`，ABI 不匹配导致 SIGSEGV；这是 WAMR issue #4539 的已知问题（`wamrc` 以 `BUILD_WAMR_LIBC_WASI=1` 构建、运行时 `LIBC_WASI=0`）。
+
+修复步骤（stock 2.1.9 镜像无需重建）：
+
+1. 使用不带 WASI 内置符号的 wamrc（本机将二进制内 `wasi_unstable` / `wasi_snapshot_preview1` 各改名 1 处得到 `wamrc-nowasi`），加 `--invoke-c-api-import` 编译；
+2. `append_aot_to_wasm.py` 追加 `wamr-aot` custom section；
+3. Envoy 配置 `runtime: envoy.wasm.runtime.wamr` + `allow_precompiled: true`。
+
+修复后实测：`key-auth` 启动约 4s，`wasm.envoy.wasm.runtime.wamr.active=18`、`crash_total=0`；`ai-statistics` AOT 小请求 200。
+
+**新阻塞：WAMR 2.0.0 + Go wasm 大 Body 崩溃**
+
+- `ai-statistics.wasm`（Go wasm，6.3MB）在 AOT 下请求体 ≤896KiB 返回 200；1MiB 返回 200 后 Envoy 进程 SIGSEGV（exit 139），5MiB 同样。
+- JIT 模式下同一请求触发 Go 运行时 fatal（`runtime: out of memory: cannot allocate 4194304-byte block (4030464 in use)` / `fatal error: unlock of unlocked lock`），WAMR 先报 `[GC_ERROR]Heap is corrupted, heap migrate failed` 和 `Error: app heap is corrupted ... export malloc/free`；JIT 把随后的 `unreachable` 捕获为 wasm trap，请求 503、进程存活。
+- AOT 原因：Go fatal 路径（`runtime.fatalthrow` → `switchToCrashStack0`）在 AOT 生成的 x86-64 代码中访问无效地址，成为宿主 SIGSEGV；Envoy 2.1.9 的 AOT 路径未将其转换为 wasm exception，整个 worker 进程退出 139。gdb 证据：`Thread 38 "wrk:worker_15" received signal SIGSEGV`，rip `0x401b4d76`（AOT code 区），栈帧含 `runtime.fatalthrow`、`switchToCrashStack0`。
+- 注意手工配置 Wasm filter 的 `root_id`：实测这批 Go plugin 需要 `root_id: ""` 才会执行插件回调；填 `root_id: key-auth` 等非空值时 VM 能创建但插件逻辑静默不生效（请求直接放行 200、无 wasm log），会污染 bench 结果。Higress 控制面下发配置时需保持一致的 root_id。
+- `key-auth`（仅 header 鉴权）在 WAMR AOT 下可正常工作（缺 key 401、带 key 200），5/10/20MiB 大 Body 透传也 200、`crash_total=0`（见 12.8.2）；但 `bot-detect` 在 WAMR AOT 下 root context 初始化（re2 正则初始化）即触发 `Heap is corrupted, heap migrate failed` 并 exit 139，无需请求体。说明 WAMR 2.0.0 对“未导出 malloc/free 的 wasm”的崩溃门槛因插件初始化/内存增长而异。
+- JIT 启动：6.3MB `ai-statistics.wasm` 编译/初始化跑满单核 >3.5 分钟仍未 ready，观测上也难以接受。
+
+需要与 pilot 透传分开处理：patch WAMR app heap 与 Go runtime 线性内存冲突（单纯升级到 2.4.x 已验证无效，见 12.11）、或改用 TinyGo/导出 malloc/free 的插件构建（待验证）。
+
+### 12.3 pilot 需要补齐的 runtime + allow_precompiled 透传
+
+**现状证据**
+
+- Higress v2.1.9 的 `WasmPlugin` 转换入口：`pkg/ingress/config/ingress_config.go:999` `convertIstioWasmPlugin()`，只映射 URL、SHA、插件配置、匹配规则、failStrategy 等；Higress `api/extensions/v1alpha1/wasmplugin.proto` 与 Istio `extensions/v1alpha1` WasmPlugin API 都没有 `runtime` / `allow_precompiled` 字段。
+- Envoy Wasm 配置由 Higress Istio fork 生成：`pilot/pkg/networking/core/v1alpha3/extension/wasmplugin.go` 的 `toEnvoyHTTPFilter()` 使用 `ConfigDiscovery` 下发 Wasm 配置；真正组装 `Wasm` 的 `VmConfig` 不在该文件设置 runtime/allow_precompiled。
+- `higress-group/istio@3a661d92` `pkg/wasm/convert.go` 已有：
+  - 常量 `wamrRuntime`、`wamrAotPrefix`、`wamrAot`、`wamrAotMaxVersion = "2.1.0"`；
+  - `containsWamrAotInCustomSection(wasmModulePath)`：用 wazero 解析 wasm 自定义 section，识别 `wamr-aot` 或 `wamr-aot-<version>`（version < 2.1.0）并返回 true；
+  - 但该函数在非测试代码中未被调用，`convertWasmConfigFromRemoteToLocal()` 只做远程下载→本地文件路径改写和内部 env 清理。
+
+**建议的改动（按侵入性从小到大）**
+
+1. **自动探测 + 透传（推荐，复用现有 helper）**
+   - 在 `pkg/wasm/convert.go::convertWasmConfigFromRemoteToLocal()` 拿到下载后的本地文件路径 `f` 后，调用 `containsWamrAotInCustomSection(f)`；
+   - 命中时设置 `vm.Runtime = wamrRuntime`、`vm.AllowPrecompiled = true`；未命中保持默认（V8）行为；
+   - 需要同时确认 Envoy proto 中 `VmConfig.AllowPrecompiled` 字段在 v2.1.9 对应 go-control-plane 版本可用（`envoy/extensions/wasm/v3/wasm.proto` 字段 5，当前依赖版本已有），以及 `Runtime` 字段写值不会被后续 marshal 丢弃；
+   - 在 `containsWamrAotInCustomSection` 中补充 AOT 版本与运行时版本的一致性校验，避免把 wamr 2.4.x 的 AOT 当成可用；`wamrAotMaxVersion = "2.1.0"` 只覆盖旧上限，不能替代“运行时内置 WAMR 版本”的精确约束。
+2. **显式配置字段（可控灰度，需改 CRD/API）**
+   - 在 Higress `WasmPlugin` CRD / Istio fork API 中增加类似 `vmConfig.runtime`（`v8`/`wamr`）与 `vmConfig.allowPrecompiled` 字段，或先支持注解（例如 `higress.io/wasm-runtime: wamr`、`higress.io/wasm-allow-precompiled: "true"`）由 `convertIstioWasmPlugin()` 透传到 Istio 内部模型；
+   - 好处：可以按插件/路由灰度，不被自动探测误判；代价：CRD schema、Console 表单、校验与文档都要同步更新；
+   - 注意 `oci://` 插件制品路径由 pilot `pkg/wasm` 下载并改写为本地文件，AOT 制品仍应走同一路径（`.aot.wasm`），不要绕开缓存/校验。
+3. **临时实验路径（不改控制面）**
+   - 通过 EnvoyFilter 对目标 Wasm filter 的 `typed_config` 打补丁，覆盖 `vm_config.runtime` / `allow_precompiled` / `code.local.filename`，并将 `.aot.wasm` 挂载到网关 Pod（`global.volumeWasmPlugins: true` + hostPath `/opt/plugins`，见 `helm/core/templates/_pod.tpl`）；
+   - 适合验证 WAMR AOT 行为；正式迁移仍应落在 pilot 透传，避免每个插件手工维护 EnvoyFilter，且注意 WasmPlugin CR 生成的 filter 名称/ECDS 时序需核对。
+
+**构建/发布链路配套**
+
+- 插件构建：`wasm → wamrc（与网关 Envoy 内置 WAMR 版本一致）→ .aot → append AOT custom section → .aot.wasm`；把 wamrc 版本固定到 CI 镜像，与 gateway 镜像的 WAMR 版本联动升级。
+- 灰度：先按单个插件/路由打开 AOT，确认 Envoy 有 `wasm.envoy.wasm.runtime.wamr.*` 指标、无 `wasm_fail_stream`/crash/rebuild 异常，再扩大范围。
+- **前置阻塞（更正）**：存量 2.1.9 镜像本身能加载 AOT（wamrc 去 WASI 符号 + `--invoke-c-api-import` 后已验证）；真正前置阻塞是 pilot 未透传 `runtime`/`allow_precompiled`，以及 WAMR 对 Go wasm ≥1MiB 请求体的崩溃（见 12.2）。新镜像不能替代 pilot 透传；单纯升级 WAMR 2.4.x 也无效（12.11），需要 patch WAMR app heap 布局或改插件/架构。
+
+### 12.4 四方案 × 两插件压测矩阵
+
+目标：用同一套流量模型，对比 `ai-proxy` 与 `ai-statistics` 在 **Wasm(V8) / WAMR AOT / golang-filter / ext_proc** 下的内存行为与病态 case，为“哪些能力留 Wasm、哪些转 Go filter、哪些下沉 ext_proc”提供数据。
+
+| 维度 | Wasm (V8，现状) | WAMR AOT | golang-filter `.so` | ext_proc |
+|---|---|---|---|---|
+| 执行位置 | Envoy 进程内，每 worker 一个 V8 VM | Envoy 进程内，每 worker 一个 WAMR VM（执行 AOT） | Envoy 进程内，原生 Go | 独立进程，gRPC 回调 |
+| `ai-proxy` 可行性 | 现状基线；支持 Provider 配置/协议转换/流式转换 | 同一 Wasm 编译产物换运行时；先解决 12.2 的 AOT 加载问题 | 整包重写成本高；只适合做某个狭窄 Provider/路径验证；共享 Envoy 进程 | 可承载 Body 转换/协议转换，但增加一跳与流控复杂度；要限制大 Body/缓冲 |
+| `ai-statistics` 可行性 | 现状基线；route-scoped CR 导致 VM 数放大，SSE 累积是热点 | 同一插件换运行时；主要验证线性内存上限/GC 表现是否优于 V8，启动时间是否可接受 | 部分适合：进程内增量解析 SSE、原生 Go GC；需新增 filter 并重编网关镜像 | 最自然：只读观测下沉为独立服务，可增量解析 SSE/JSON；v2.1.9 Envoy 1.27 无 observability_mode，只能阻塞式；2.2.3+ 可评估 observability_mode |
+| 典型内存病态 | 线性内存只扩不缩；100MB Body 缓冲；SSE 全量累积；O(n²) 拼接；每路由每 worker VM | 同样受线性内存“只扩不缩”约束；另加 AOT 加载/启动、native symbol 兼容风险 | Go GC 可回收，但仍在 Envoy 进程内，堆峰值/泄漏直接抬 Envoy RSS；需防全量 body | 进程隔离，可独立扩缩容/限流；需防 gRPC 队列堆积、SSE 每 chunk 往返放大延迟、观测模式误用阻塞业务 |
+| 动态指标 | Wasm host 指标有限 | 同 Wasm | Envoy 指标配置期定义，动态标签受限 | 服务侧 Prometheus/OTel 指标自由 |
+| 热更新与隔离 | WasmPlugin CR 热更新；VM 级失败仍在 Envoy 进程 | 同 Wasm | EnvoyFilter/镜像级更新，`.so` 不热替换 | 服务滚动更新，进程级隔离，可 fail-open |
+| 主要验证问题 | 基线 RSS/线性内存曲线；长 SSE/大 Body/配置抖动 | AOT 是否真正降低 RSS、启动与 CPU 是否可接受；AOT crash/重建是否稳定 | 去掉 V8 后的 RSS、GC 后回落、SSE 解析峰值；是否可接受重编镜像 | 额外延迟 p99、吞吐上限、失败隔离；observability_mode 在 Envoy 1.36 的流控表现 |
+
+**统一压测场景（建议按插件分别跑，再跑组合）**
+
+1. **长 SSE**：100 并发，每条 4k token 回答，持续 30 分钟；观察 `ai-statistics` 线性内存/Go 堆、Envoy RSS、`ai-proxy` 流式转换内存、`wasm_fail_stream`。
+2. **大 Body**：1 MB / 10 MB / 100 MB 非流式请求各若干（按业务上限裁剪）；观察 100 MB 缓冲、`[]byte→string` 复制、413/OOM/延迟。
+3. **多路由放大**：50 个 AI Route，每个都有 route-scoped `ai-statistics`；观察 VM 数量/RSS 基线（Wasm 系列）与 Go filter/ext_proc 的对照。
+4. **配置抖动**：频繁更新 AI Route/Provider/WasmPlugin 配置；观察 `created`、`rebuild_total`、旧代 VM 是否滞留、RSS 是否随配置更新持续抬升。
+5. **空闲回落**：压测结束后静置 10–30 分钟，观察 RSS/working set 是否回落到基线；区分“峰值保留”与“真实泄漏”。
+6. **启动与扩容**：模拟滚动重启/HPA；记录首请求就绪时间与冷启动 RSS（WAMR 解释器/AOT、Go filter、ext_proc 各自）。
+7. **故障注入**：杀掉 ext_proc 服务、触发 Wasm trap/VM crash、让 Go filter 返回错误；验证 fail-open/fail-closed、503 比例、Envoy 是否存活。
+
+**关键指标**
+
+- 进程：container working set、RSS、`/memory`（Envoy heap）、`wasm.envoy.wasm.runtime.{v8,wamr}.active/created`、插件级 `memory_size`/`crash_total`/`rebuild_total`/`recover_error`、`wasm_fail_stream`；
+- 请求：SSE 首 token/尾延迟 p99、普通请求 P99、413/429/503/5xx、ext_proc gRPC 延迟与失败数、队列长度；
+- 业务：token 统计准确性、审计日志完整性、AI Route/Provider 配置生效一致性；
+- 资源：CPU、网络（ext_proc 序列化/传输开销）、重启期间请求失败率。
+
+**验收基线（建议，压测前可按 SLO 调整）**
+
+- 全场景无因插件/运行时导致的 `wasm_fail_stream` 或 5xx；
+- 空闲 10 分钟后 RSS 回落至基线附近（允许分配器保留少量页），不随压测轮次单调上涨；
+- 长 SSE 下 `ai-statistics` 线性内存/Go 堆有上界，不随 token 数线性累积；
+- `active` VM 数量与“插件 CR 数 × worker 数”同阶，`created` 不持续无界增长；
+- ext_proc 故障时业务 5xx 不增加（只读观测 fail-open）；
+- WAMR AOT 压测前先通过 AOT 加载/实例化 smoke test（12.2 阻塞项清零）。
+
+### 12.5 后续拆分方向：Wasm 请求头开关 + ext_proc 后台观测服务
+
+在最新稳定版本（优先包含 Envoy 1.36 / `observability_mode` 的 2.2.3+）上，把全局观测、审计、统计类插件按“是否在请求关键路径做决策”拆成两层：
+
+1. **Wasm（或 golang-filter）侧：只做请求头路由/开关**
+   - 仅读取请求头、少量元数据，完成路由、Provider 选择、采样/开关判定；不缓冲 Body，不累积 SSE，不做全量日志拼接；
+   - 在 Wasm 中用轻量匹配（避免大配置/大正则），需要的动态逻辑可放 golang-filter；观测类开关如需热更新，优先 Wasm 路由规则，Go filter 则接受 EnvoyFilter/镜像发布节奏。
+2. **ext_proc 后台服务：观测/审计/统计**
+   - 承接 `ai-statistics`、审计日志、token/成本统计等只读解析工作；独立进程、独立扩缩容和内存限制；
+   - 对请求只读转发/采样，设置队列上限与丢弃策略，失败 fail-open，避免阻塞网关主链路；
+   - 高版本 Envoy 可评估 `observability_mode`（只观察、不参与响应，注意 flow control 仍有限制）；Envoy 1.27 只能阻塞式 `STREAMED`，高并发 SSE 需先压测 gRPC 往返成本，必要时对 chunk 合并/采样转发；
+   - Body/SSE 解析做增量与上限保护（最大缓存、最大事件长度、单连接超时），不再把整段 `answer` 放在网关侧。
+3. **golang-filter 的位置**
+   - 适合：需要进程内低延迟上下文、Envoy 路由/cluster 信息、或原生 Go 并发/长连接的窄功能（如请求头开关的复杂判定、MCP 长连接）；
+   - 定位为 Wasm 的补充；共享 Envoy 进程意味着内存/崩溃域不隔离，上线前必须设置 `memory limit` + Overload Manager 水位保护（例如高水位关闭 keep-alive、更高水位拒绝新请求）和 RSS 斜率监控；
+   - 不适合整包替代 `ai-proxy`，仍按“功能拆分”迁移。
+
+### 12.6 本节新增待核实项
+
+- 在 v2.1.9 完整 Higress 控制面（controller + pilot + gateway）中，EnvoyFilter 或修改后的 pilot 能否稳定覆盖 WasmPlugin 生成的 Wasm filter；需核对 filter 名称、ECDS 下发时序和热更新行为。
+- WAMR 2.0.0 的 app heap 与 Go wasm 冲突修复方式：升级 WAMR（2.4.x/更高）后 AOT 格式需匹配新 wamrc；或验证插件侧导出 malloc/free / TinyGo 编译能否规避 ≥1MiB 请求体崩溃。
+- WAMR AOT 长上下文（5/10/20MiB）与长 SSE 压测数据：被 ≥1MiB 崩溃阻塞；仅小请求 smoke test 通过。
+- ext_proc 在 2.2.3+ 的 `observability_mode` 与流控表现、以及 `ai-proxy` 迁移到 ext_proc 的延迟/吞吐代价；2.1.9 单独替换 Envoy 1.36 二进制的 xDS 兼容性仍需完整控制面验证（见 12.9）。
+
+### 12.7 Ubuntu 节点 POC 实测结果（2026-12-21，ai-statistics / ai-proxy）
+
+**环境与负载**
+
+- 节点：Ubuntu 24.04，16 核，62G 内存；Docker + 镜像 `higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/gateway:2.1.9`（Envoy 1.27.7），`--entrypoint envoy --network host` 独立运行；未带完整 Higress 控制面/pilot。默认 16 worker，Wasm 统计 `active=18`、`created=19`。
+- 上游：本机 Python mock OpenAI SSE 服务（`/v1/chat/completions`，`text/event-stream`，chunked）。
+- 统一负载：48 请求/轮 × 3 轮，并发 48；每条响应 1200 个 SSE chunk × 2048B（约 2.5MB/响应）；每轮后采样 Envoy 容器 cgroup v2 的 `anon`/`file`，轮次结束后静置 10s 再采样一次。
+- 脚本与产物：远程 `/tmp/poc/`（`poc_runner.py`、`mock_llm.py`、`loadgen.py`、`extproc/`、`gofilter/`、`results/*.json`、`logs/`）。核心命令：
+
+```bash
+python3 /tmp/poc/poc_runner.py --cases v8_slim,v8_append,v8_aiproxy,extproc,gofilter \
+  --rounds 3 --requests 48 --concurrency 48 --chunks 1200 --chunk-size 2048 --idle 10
+```
+
+**实测结果（Envoy 容器 cgroup anon，单位 MB）**
+
+| 方案 / 用例 | listener ready / first HTTP | anon 基线(预热后) | 第 1 轮 | 第 2 轮 | 第 3 轮 | 静置 10s | 失败 | p50 / RPS（3 轮范围） |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Wasm V8 + `ai-statistics` slim（仅请求头 `consumer`） | 606 / 618 ms | 332.5 | 407.1 | 417.7 | 421.3 | 421.3 | 0 | 1405–1425 ms / 28.6–29.5 |
+| Wasm V8 + `ai-statistics` append（`question` + `answer` append） | 560 / 570 ms | 349.6 | 992.2 | 1120.6 | 1161.4 | 1161.4 | 0 | 2962–3152 ms / 12.1–12.9 |
+| Wasm V8 + `ai-proxy`（OpenAI 自定义 URL 透传 mock） | 847 / 861 ms | 523.4 | 524.9 | 525.9 | 526.9 | 526.9 | 0 | 1318–1533 ms / 25.3–26.9 |
+| `ext_proc`（Go 独立进程，响应体 STREAMED，只做字节计数） | 285 / 302 ms | 18.7 | 35.4 | 39.7 | 42.3 | 42.3 | 0 | 1340–1442 ms / 27.3–29.1 |
+| `golang-filter` `.so`（进程内 Go，只做字节计数） | 283 / 292 ms | 20.6 | 34.7 | 35.5 | 35.8 | 35.8 | 0 | 1343–1430 ms / 27.2–27.9 |
+
+**补充观测**
+
+- `ai-statistics` append 是明确的内存病态源：同等负载下 anon 从 349.6MB 涨到 1161.4MB（+811.8MB），静置 10s 未回落；p50 延迟约为 slim 的 2.1 倍，RPS 约为 slim 的 43%。slim 配置增长 88.8MB 后趋稳，但静置同样未回落（V8 线性内存只扩不缩）。
+- `ai-proxy` 在该透传场景（openai provider + `openaiCustomUrl` 指向 mock）下内存稳定：522–527MB，3 轮仅 +3.5MB；p50 约 1.3–1.5s。注意这是透传 mock 的 smoke/POC，不代表所有 Provider 协议转换路径。
+- `ext_proc` 独立进程 RSS 25.5MB（HWM 33.9MB）；与 Envoy 容器合计约 42MB + 26MB ≈ 68MB。Envoy 侧建立 16 条 HTTP/2 连接（每 worker 一条）；145 个流全部 `upstream_rq_200`，无 timeout/reset。POC 服务端统计到 145 个 stream、29,567 个 response body 回调、173,131 个 `data:` 事件（理论 145×1201=174,145，约 99.4%；字节级计数存在跨帧拆分漏计，生产实现需按行缓冲解析）。
+- `golang-filter` 进程内 POC 预热响应头 `x-poc-go-filter: on` 正确；Envoy 容器 anon 稳定在 35–36MB。gofilter/ext_proc 的 POC 都只做流式字节计数，未实现 `ai-statistics` 的 JSON/SSE 解析、token 统计与日志字段，因此其内存/延迟数据只证明“运行时与进程模型”差异，不等价于完整功能迁移后的开销。
+- 失败注入（ext_proc fail-open）：停掉 ext_proc 服务后，同一 Envoy 配置连续 3 次请求均 `200 OK`，耗时 10–12ms，响应无 `x-poc-ext-proc` 头；`failure_mode_allow: true` 生效。注：48 并发冷启动时曾出现 1 次 503，定位为本机 Python mock 的 listen backlog（默认 5）不足而非 ext_proc；将 mock `request_queue_size` 调到 512 并放宽 `message_timeout` 到 5s 后，3 轮 0 失败。
+- 文件页缓存：append 用例中容器 cgroup `file` 从 0.01MB 逐轮涨到 1.50 → 2.99 → 4.48MB（静置后 `inactive_file` 仍为 4.47MB），对应 access log 写入（每条约 32KB，answer 字段带 `[truncated]` 标记；POC 使用的 `ai-statistics` 2.0.3 wasm 与本地 2.1.9 源码默认 `value_length_limit=4000` 的差异待单独核对）。这类文件页缓存可回收，但不会自动归还节点；和 Wasm 匿名内存（`anon`，不可被 page cache 回收）是两类不同问题。
+- WAMR 基线（2026-12-21 晚更正）：同一 `ai-statistics.wasm`（6.3MB）解释器/JIT 启动极慢：解释器 150s 内未就绪，JIT 跑满单核 >3.5 分钟仍未 ready；AOT（wamrc-nowasi + 追加 section）约 4s 就绪，小请求 200，但请求体 ≥1MiB 时 Go wasm 触发 WAMR app heap 损坏，AOT 致 Envoy SIGSEGV（139）、JIT trap 返回 503（详见 12.2）。pilot 仍未透传 `runtime`/`allow_precompiled`。因此 WAMR AOT/JIT 在 5/10/20MiB 长上下文下无压测数据，不能给出内存结论。
+- Overload Manager 验证：`envoy.resource_monitors.fixed_heap` + `shrink_heap` / `disable_http_keepalive` / `stop_accepting_requests` 在 2.1.9 Envoy 1.27 上 `--mode validate` 通过（YAML 中 `threshold` 需写成 `value: 0.9` 的 `ThresholdTrigger` 消息）。在 V8 append 大流量测试中（`max_heap_size_bytes=512MB`），容器 anon 从 328.8MB 涨到 955.6MB，但 `overload.envoy.resource_monitors.fixed_heap.pressure=17`，三个 action 均 `active=0`、`shrink_count=0`，`server.memory_allocated≈59MB`。说明 `fixed_heap` 只覆盖 Envoy allocator 可见内存，覆盖不到 V8 Wasm 线性内存，不能作为唯一内存保护。
+
+**结论边界与待验证**
+
+- 已验证（verified）：S1 插件瘦身（去掉流式累积）对内存和吞吐的改善最大；V8 + 流式 append 存在单调增长且静置不回落的内存遗留；`ai-proxy` 透传场景 V8 基线稳定；`ext_proc` / `golang-filter` 在运行时层面将容器内存从数百 MB 降到数十 MB；ext_proc fail-open；Overload Manager `fixed_heap` 配置可用但不能感知 Wasm 线性内存。
+- 未验证（unverified）：生产环境 10–30 分钟以上静置是否回落；30 分钟长稳；多路由 / 配置抖动下 `created` / `rebuild_total` 放大；100MB 大 Body 非流式（413/OOM）；ext_proc 实现完整 `ai-statistics` 语义后的 CPU/延迟；2.2.3+ `observability_mode`；Kubernetes 节点级 page cache 归还（`memory.reclaim` 仅回收可回收页，对 Wasm anon 无效）；`wasm...plugin.ai-statistics.memory_size` 在该镜像 stats 中未出现（仅有 `active/created/crash/rebuild/recover` 与 cgroup 指标）。
+- 单机 mock 与压测脚本和 Envoy 共享 16 核，延迟/吞吐只适合同环境相对比较；所有 p50 在 1.3–1.5s 附近也说明本负载受 mock/压测端影响较大。
+
+### 12.8 长上下文大 Body POC（5M/10M/20M，mock LLM，2026-12-21）
+
+**请求体构造**
+
+- 参考 Grok 风格的超长会话历史，生成 3 份 OpenAI chat 格式请求体，均严格命中目标字节数：
+  - `/tmp/poc/bodies/longctx_5m.json`：5 MiB（5,242,880B），684 条消息，227 轮 user/assistant/tool 历史；
+  - `/tmp/poc/bodies/longctx_10m.json`：10 MiB（10,485,760B），1,404 条消息，467 轮；
+  - `/tmp/poc/bodies/longctx_20m.json`：20 MiB（20,971,520B），2,841 条消息，946 轮。
+- 每份历史包含 system、多轮 user/assistant、大量 `tool` 结果与一段长 history-context filler，末尾为短 user 提问；内容为合成文本，不含真实会话/敏感数据。
+- **上游 provider 全部是本机 mock LLM（127.0.0.1:19090）**：`ai-proxy` 配置为 `provider.type=openai` + `openaiCustomUrl=http://127.0.0.1:19090/v1`，请求不离开本机、不调用任何真实 LLM API；mock 已支持 Content-Length 与 `Transfer-Encoding: chunked` 请求体读取（ai-proxy 会移除 Content-Length 改走 chunked，未处理 chunked 时会在大 body 下出现 503/截断）。
+- 负载：每轮 8 请求、并发 8、2 轮；响应保持很小（20 chunk × 256B）以隔离请求体因素；每轮后与静置 5s 采样 Envoy cgroup anon。`ext_proc` 使用 `request_body_mode: STREAMED`；`golang-filter` 增加 `DecodeData` 流式计数（均不缓冲整段 body）。
+
+**Envoy 容器 cgroup anon（MB，基线 → R1 → R2 → 静置 5s）与 p50 延迟**
+
+| Body | 方案 | anon 基线 | R1 | R2 | 静置 5s | 净增 | p50 R1/R2 | 失败 |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| 5 MiB | V8 ai-statistics slim | 335.5 | 409.0 | 461.7 | 461.7 | +126.2 | 55.4 / 48.4 ms | 0 |
+| 5 MiB | V8 ai-statistics append | 341.0 | 483.0 | 568.0 | 568.0 | +227.0 | 73.3 / 64.4 ms | 0 |
+| 5 MiB | V8 ai-proxy | 497.8 | 719.0 | 844.9 | 844.9 | +347.1 | 182.7 / 168.5 ms | 0 |
+| 5 MiB | ext_proc（STREAMED req/resp） | 18.7 | 53.3 | 61.4 | 61.4 | +42.8 | 43.1 / 39.5 ms | 0 |
+| 5 MiB | golang-filter | 20.6 | 43.1 | 51.7 | 51.8 | +31.2 | 36.9 / 43.1 ms | 0 |
+| 10 MiB | V8 ai-statistics slim | 329.7 | 500.0 | 598.4 | 598.4 | +268.7 | 88.1 / 77.9 ms | 0 |
+| 10 MiB | V8 ai-statistics append | 337.0 | 590.1 | 735.3 | 735.3 | +398.3 | 108.5 / 145.3 ms | 0 |
+| 10 MiB | V8 ai-proxy | 492.2 | 985.4 | 1177.5 | 1177.5 | +685.3 | 346.0 / 356.7 ms | 0 |
+| 10 MiB | ext_proc | 18.6 | 53.3 | 67.5 | 67.5 | +48.9 | 64.4 / 63.5 ms | 0 |
+| 10 MiB | golang-filter | 20.4 | 41.2 | 47.4 | 47.4 | +26.9 | 64.4 / 49.2 ms | 0 |
+| 20 MiB | V8 ai-statistics slim | 329.9 | 619.2 | 713.6 | 713.6 | +383.7 | 207.9 / 238.6 ms | 0 |
+| 20 MiB | V8 ai-statistics append | 332.6 | 717.6 | 954.3 | 954.3 | +621.7 | 281.4 / 549.6 ms | 0 |
+| 20 MiB | V8 ai-proxy | 523.6 | 1063.1 | 1920.4 | 1920.4 | +1396.8 | 1690.5 / 848.7 ms | 0 |
+| 20 MiB | ext_proc | 18.3 | 55.0 | 70.6 | 70.6 | +52.3 | 126.8 / 127.9 ms | 0 |
+| 20 MiB | golang-filter | 20.1 | 44.8 | 51.1 | 50.7 | +30.5 | 105.5 / 124.2 ms | 0 |
+
+**观察**
+
+- 大 Body 比长 SSE 更陡：即使 `ai-statistics` slim 只配请求头属性，插件仍注册 `ProcessRequestBody` 并设置默认 100MB buffer limit，20MiB 下 Envoy anon 也涨 +384MB 且静置不回落；append 为 +622MB。
+- `ai-proxy` 放大最明显：20MiB、8 并发 × 2 轮就从 524MB 涨到 1920MB（+1.4GB，约为本次请求体总量 16×20MiB=320MiB 的 4.4 倍量级），p50 0.85–1.69s、RPS 4.6–5.1；符合 Wasm 内多次缓冲/JSON 解析/重写与线性内存只扩不缩的预期。
+- `ext_proc`（请求/响应体均 STREAMED）与 `golang-filter`（DecodeData/EncodeData 流式计数）在 5/10/20MiB 下 Envoy anon 仅 47–71MB / 47–52MB，均 0 失败；ext_proc 独立进程 RSS 27.8 → 29.5 → 36.9MB（HWM 48.8 → 60.0 → 67.3MB），随 body 增大略有增长但无整段累积。`ext_proc` 的 `req_body_msgs` 随尺寸为 123/211/396。
+- 本轮所有用例 0 失败；结果 JSON 已按尺寸保存到 `/tmp/poc/results_{5m,10m,20m}/`。
+- 限制：单机 mock + 合成历史，8 并发 × 2 轮，未测 100MiB、生产多路由、长稳、OOM 及容器 memory limit 触发行为；ext_proc/golang-filter 仍只做流式计数，未做完整 JSON/token 语义。
+
+#### 12.8.1 128 请求 / 8 并发 × 2 轮：p50 / p95 / p99 与内存（2026-12-21 补测）
+
+参数：`--requests 128 --concurrency 8 --rounds 2 --chunks 20 --chunk-size 256`，每轮前 warmup；数据在 `/tmp/poc/results_128_{5m,10m,20m}/` 与 `run128_*.log`（`results_128_*/extproc.json` 为旧残留，使用 `extproc_stream`）。单位：延迟 ms，内存为 Envoy 容器 cgroup `anon` MB。
+
+| Body | 方案 | anon 基线 | R1 anon | R2 anon | 静置 5s | p50 R1/R2 | p95 R1/R2 | p99 R1/R2 | 失败 |
+|---|---|---:|---:|---:|---:|---|---|---|---:|
+| 5 MiB | V8 ai-statistics slim | 338.6 | 654.4 | 655.8 | 655.8 | 45.3 / 32.2 | 80.7 / 83.7 | 98.5 / 107.3 | 0 |
+| 5 MiB | V8 ai-statistics append | 355.7 | 756.0 | 757.7 | 757.7 | 45.4 / 42.3 | 102.4 / 93.9 | 110.9 / 105.2 | 0 |
+| 5 MiB | V8 ai-proxy | 510.5 | 1017.0 | 1019.9 | 1019.9 | 161.4 / 161.3 | 507.1 / 416.4 | 559.4 / 536.6 | 0 |
+| 5 MiB | ext_proc（STREAMED） | 18.7 | 74.8 | 78.9 | 78.9 | 42.8 / 43.2 | 53.1 / 51.8 | 63.4 / 56.4 | 0 |
+| 5 MiB | golang-filter | 20.6 | 62.3 | 62.5 | 62.5 | 41.8 / 40.2 | 58.1 / 48.8 | 94.2 / 53.0 | 0 |
+| 10 MiB | V8 ai-statistics slim | 318.7 | 717.6 | 717.8 | 717.8 | 57.6 / 58.1 | 122.2 / 145.5 | 150.4 / 197.4 | 0 |
+| 10 MiB | V8 ai-statistics append | 342.5 | 1065.0 | 1016.9 | 1016.9 | 84.5 / 74.9 | 187.4 / 206.8 | 201.5 / 222.5 | 0 |
+| 10 MiB | V8 ai-proxy | 511.7 | 1531.4 | 1530.6 | 1530.6 | 307.4 / 304.6 | 826.8 / 838.8 | 1070.7 / 987.9 | 0 |
+| 10 MiB | ext_proc（STREAMED） | 18.7 | 81.9 | 84.9 | 84.9 | 75.7 / 74.5 | 91.3 / 88.6 | 95.1 / 92.9 | 0 |
+| 10 MiB | golang-filter | 20.5 | 60.3 | 62.7 | 62.7 | 68.1 / 59.5 | 85.0 / 72.3 | 278.5 / 264.5 | 0 |
+| 20 MiB | V8 ai-statistics slim | 319.8 | 1097.9 | 1098.0 | 1098.0 | 125.1 / 103.1 | 285.7 / 261.1 | 384.4 / 343.9 | 0 |
+| 20 MiB | V8 ai-statistics append | 336.1 | 1743.9 | 1746.0 | 1746.0 | 147.3 / 145.4 | 406.3 / 365.3 | 503.5 / 431.1 | 0 |
+| 20 MiB | V8 ai-proxy | 511.7 | 2636.0 | 2656.4 | 2656.4 | 609.4 / 578.5 | 1274.7 / 1490.1 | 1622.8 / 1703.3 | 0 |
+| 20 MiB | ext_proc（STREAMED） | 18.7 | 88.9 | 89.7 | 89.7 | 135.2 / 132.8 | 160.3 / 155.9 | 170.2 / 173.9 | 0 |
+| 20 MiB | golang-filter | 20.5 | 62.8 | 65.5 | 65.5 | 118.1 / 114.6 | 135.8 / 132.8 | 155.0 / 142.3 | 0 |
+
+- 结论与 8 并发结果一致：20MiB 下 V8 `ai-proxy` 静置 anon 2.66GB（p99 1.62–1.70s），`ai-statistics` slim/append 1.10/1.75GB；ext_proc 仅 89.7MB、golang-filter 65.5MB，p99 均 ≤174ms。
+- WAMR JIT/AOT 未纳入 128 轮：`ai-statistics` 在 WAMR 2.0.0 下 ≥1MiB 请求体即崩溃（见 12.2），5/10/20MiB 全部不可用。
+
+#### 12.8.2 不处理 Body 的 header-only 插件：V8 vs WAMR AOT（2026-12-21 补测）
+
+插件：`key-auth`（Go wasm，1.11MB，仅 `onHttpRequestHeaders` 鉴权；缺 key 返回 401、带 `apikey: test-key` 返回 200；`root_id: ""`）。配置指向 mock_llm `/v1/chat/completions`（20 chunks × 256B SSE），warmup 32 请求；3 轮 × 256 请求 / 16 并发；大 Body 为 5MiB(16 请求/4 并发)、20MiB(8 请求/4 并发) 透传。同一 `gateway:2.1.9` 镜像、同一配置，仅切换 `runtime` 与 wasm 产物。结果文件 `/tmp/poc/bench_keyauth_{v8,wamr_aot}.json`。
+
+| 指标 | V8 | WAMR AOT | 差异 |
+|---|---:|---:|---|
+| 启动就绪（ready） | 414.5ms | 320.7ms | AOT 快 ~23% |
+| 首请求耗时 | 15.6ms | 17.2ms | 接近 |
+| 静置 anon（3 轮后） | 104.1MB | 34.8MB | **AOT 省 ~67%** |
+| RPS（3 轮） | 770 / 751 / 748 | 659 / 531 / 657 | AOT 约 -18%（单轮抖动大） |
+| p50（3 轮） | 19.9 / 21.0 / 20.9ms | 23.5 / 29.7 / 24.0ms | AOT 慢 ~8–15% |
+| p95（3 轮） | 25.3 / 25.4 / 25.3ms | 30.0 / 37.4 / 29.3ms | AOT 慢 ~16–45% |
+| p99（3 轮） | 27.3 / 27.1 / 26.9ms | 31.8 / 39.7 / 31.3ms | AOT 慢 ~14–32% |
+| TTFB p50（3 轮） | 6.6 / 8.1 / 7.9ms | 9.5 / 13.8 / 10.1ms | AOT 慢 ~2–3ms |
+| 20MiB 大 Body 透传 | 8/8 200，anon 111.4MB | 8/8 200，anon 50.4MB | 均 0 失败、crash_total=0 |
+| 5MiB 大 Body 透传 | 16/16 200，anon 107.1MB | 16/16 200，anon 47.2MB | 同上 |
+
+- 结论：**header-only 插件用 WAMR AOT 可稳定工作**，内存只有 V8 的约 1/3，启动更快；代价是 p50/p99 增加约 15–20%、吞吐略低（本机同机压测含 mock 与 loadgen，延迟绝对值只作相对参考）。即使 20MiB Body 透传（插件不读 Body），AOT 也只涨 ~15MB anon，不触发 Go 大 Body 崩溃。
+- 对照：同为 header-only 的 `bot-detect`（852KB，初始化 re2 正则）在 WAMR AOT 下启动即 `Heap is corrupted, heap migrate failed` → exit 139，无法进入压测；V8 正常。说明 WAMR AOT 适用范围取决于插件初始化/运行期是否触发未导出 malloc/free 的 wasm `memory.grow`。
+- 大 Body 20MiB 透传已补 32 请求/8 并发 × 2 轮的 p50/p95/p99 对比，见 12.11；V8 与 WAMR AOT 延迟同档，WAMR anon 更低。
+- 测量注意：`root_id` 必须置空，否则插件逻辑静默不执行（见 12.2），会测成“空 Wasm filter”数据；本轮已先验证 401/200 行为后再压测。
+
+### 12.9 2.1.9 单独升级 Envoy 启用 ext_proc `observability_mode` 的可行性（2026-12-21 实测）
+
+**结论：技术上可做，最小改动是自定义 gateway 镜像只替换 `/usr/local/bin/envoy`（保持 2.1.9 controller/pilot/pilot-agent/CRD 不变），但属于非官方支持组合，xDS 兼容性必须灰度验证。**
+
+**版本与二进制事实**
+
+| 项 | gateway:2.1.9 | gateway:2.2.3 |
+|---|---|---|
+| Envoy | 1.27.7（`ced6d816`） | 1.36.4（`4735dd6b`） |
+| pilot-agent | 1.19-dev | 1.27-dev |
+| 启动脚本 | `higress-proxy-start.sh` → `pilot-agent $*` | 同（`exec` 差异） |
+| bootstrap 模板 | `envoy_bootstrap_tmpl.json` / lite md5 `bd889d1e…` / `b6c344cc…` | 与 2.1.9 字节级相同 |
+| WAMR runtime | 有 `envoy.wasm.runtime.wamr` | **无**（仅 `null`/`v8`） |
+| ext_proc | 有 filter，但无 `observability_mode` | 有 filter，支持 `observability_mode` |
+| 其他扩展 | 有 `envoy.filters.http.squash`、opencensus/dynamic_ot tracer、trie matcher | 无上述扩展；保留 `golang`、`wasm`(V8)、`metadata_exchange`、`custom_response` |
+
+- `observability_mode` 自 Envoy 1.30 起提供。实测同一配置：1.27.7 `--mode validate` 报 `no such field: 'observability_mode'`；1.36.4 校验通过。
+- pilot-agent 传给 Envoy 的常用参数（`--base-id --concurrency --drain-time-s --parent-shutdown-time-s --restart-epoch --service-cluster --service-node --config-path --log-level --component-log-level --local-address-ip-version --allow-unknown-static-fields`）在 1.27.7 与 1.36.4 均存在。
+- **替换产物验证（镜像级）**：用 `FROM gateway:2.1.9` + `COPY envoy-136 /usr/local/bin/envoy` 构建自定义镜像，镜像内 `envoy --version` 为 1.36.4。同一份含 `observability_mode: true`（request/response body 均 `STREAMED`，ext_proc 后端 127.0.0.1:19091 不存在）的配置：原 2.1.9 镜像启动失败（`no such field: 'observability_mode'`）；替换后的镜像启动成功、`/config_dump` 出现 `observability_mode": true`，请求返回 **200，1.9ms**；同一镜像去掉 `observability_mode`（阻塞模式）返回 **500，1.9ms**。说明该 Envoy 产物可直接替换并启用观测模式（静态配置路径）。
+
+**风险与注意**
+
+- **xDS 兼容性未验证**：未在测试机跑完整 2.1.9 controller+pilot→Envoy 1.36 链路；Envoy 1.36 比 1.27 新 9 个 minor，需灰度检查 pilot 下发的 CDS/LDS/RDS/ECDS 是否被 1.36 拒收（NACK）、是否用到已移除字段；重点关注 tracing、ext_authz、自定义 filter 配置。
+- **WAMR 丢失**：2.2.3 的 1.36.4 二进制未编 WAMR；如果依赖 2.1.9 手动 EnvoyFilter 的 WAMR AOT，不要直接用该二进制，需要重编 `higress-group/envoy` 的 envoy-1.36 并打开 WAMR（同时注意 12.2 的 Go wasm 大 Body 崩溃仍未修）。
+- **squash / opencensus / dynamic_ot / trie_matcher**：2.1.9 Envoy 有、2.2.3 Envoy 无；2.1.9 控制面源码未生成 squash 配置，但若线上通过 EnvoyFilter 使用了这些扩展会启动失败，需先核对。
+- 必须使用 Higress fork 的 Envoy 构建（保留 `envoy.filters.http.golang` 与 Istio metadata exchange 等），不能换 vanilla upstream Envoy。
+- `observability_mode` 没有流控（Envoy #33319），仍需处理器侧限流、采样与超时；它也不能做鉴权/改写/拦截。
+
+**落地步骤（若采用）**
+
+1. 构建自定义镜像：`FROM gateway:2.1.9`，用 `gateway:2.2.3` 的 `/usr/local/bin/envoy`（或自行编译的 1.36.x Higress Envoy）替换 `/usr/local/bin/envoy`；保留 2.1.9 `pilot-agent` 与 bootstrap 模板。
+2. 在 ext_proc 的 `typed_config` 中设置 `observability_mode: true`，其余 `processing_mode` 按要求配置；通过 EnvoyFilter 或后续控制面字段下发。
+3. 灰度验证：检查 Envoy 启动日志无 unknown field/NACK；`/config_dump` 确认 filter 生效；压测确认无 ext_proc 后端时业务 200（send-and-go）且无内存/连接异常；准备回滚原镜像。
+4. 若允许升级控制面，优先走官方 2.2.3+ 组合（见《Higress 2.2.3》文档），避免 2.1.9 pilot + Envoy 1.36 的未支持组合。
+
+### 12.10 BigGo（Go 1.24 wasip1）大 Body 与 WAMR 兼容性社区方案调研（2026-12-21）
+
+**机制确认（与社区文档一致）**
+
+- WAMR 官方 `doc/memory_tune.md`：app heap 仅在模块**未导出 `malloc/free`**（AssemblyScript 为 `__new/__release`）且运行时无法识别 libc heap 时创建，位于模块线性内存内；文档明确建议“export malloc/free functions and disable app heap”，宿主改用 `wasm_runtime_module_malloc/free`。线性内存 grow 时 WAMR 需要迁移 app heap（`ems_kfc.c` 的 `heap migrate failed`）。
+- 实测解析 2.1.9 插件导出段：`ai-statistics.wasm`（25 exports）、`key-auth.wasm`、`bot-detect.wasm`（各 41 exports）均**没有 `malloc`/`free`/`__heap_base`/`__data_end`**；WAMR 因此为它们创建 app heap。BigGo 运行时同时把同一线性内存当 Go heap 管理，请求体 ≥1MiB 触发 Go `memory.grow` 后与 WAMR app heap 冲突。
+- Higress 2.1.6（`release-notes/2.1.6`，PR #2532）已把 Wasm Go 插件从 TinyGo 0.28/Go 1.20 迁移到 **原生 Go 1.24 `GOOS=wasip1`**（BigGo），2.1.9 插件均为 BigGo；官方文《Developing WASM Plugins with Go》也说明使用 Go 1.24 原生编译。旧 hgctl TinyGo 构建模板使用 `-gc=custom -tags='custommalloc nottinygc_finalizer'`（依赖 wasi-libc malloc 语义，与 WAMR 推荐的 libc heap 路径更接近），但 2.1.6 后官方不再用 TinyGo。
+- Higress 官方 WAMR AOT 文章（2024-04）的 WAMR/`wamrc --invoke-c-api-import` recipe 面向 C++/Rust 类插件；2.2.3 的 gateway Envoy 1.36.4 镜像只编了 V8/null，未编 WAMR（见 12.9）。
+
+**社区可落地的处理方案（按推荐顺序）**
+
+| 方案 | 做法 | 适用/已验证程度 | 风险 |
+|---|---|---|---|
+| A. 拆分 Body 处理（推荐） | Wasm 只做 header-only（auth/bot/路由标记）；Body 计数/改写/观测交给 ext_proc（STREAMED）或 golang-filter；或保留 V8 slim 并限 buffer | 已验证：ext_proc 20MiB anon 89.7MB/p99≤174ms、golang-filter 65.5MB/p99≤155ms；header-only key-auth WAMR AOT 20MiB 透传 200/crash=0 | 需要改写插件/路由，非零迁移成本 |
+| B. BigGo 插件留在 V8 + 限制缓冲 | 不切 WAMR；用 `SetRequestBodyBufferLimit/SetResponseBodyBufferLimit`（ai-proxy/ai-statistics 的 `defaultMaxBodyBytes`）限制单请求缓存；拆 slim；滚动替换释放线性内存 | V8 在 5/10/20MiB 均无崩溃；但 20MiB ai-proxy anon 达 2.6GB | 线性内存只增不减；靠限制+重启治理 |
+| C. 让模块导出 `malloc/free` 走 libc heap | C/C++/Rust wasi-sdk/emsdk 加 `-Wl,--export=malloc -Wl,--export=free`；AS 加 `--exportRuntime`；Go 可评估旧 TinyGo `custommalloc/nottinygc` 或 Go 1.24 `//go:wasmexport malloc/free` 包装；或在自建 Envoy/WAMR 构建里关闭/置零 app heap | WAMR 官方文档推荐；社区无现成 Higress BigGo 补丁，需自测 | Go GC/allocator 与 WAMR C ABI 语义不同；自定义构建需回归 |
+| D. 升级 WAMR / 换运行时 | 把镜像内 WAMR 2.0.0 升到 2.4.x（2.4.5 修 CVE-2026-54912）并重编 wamrc/AOT；或在 Envoy 编 Wasmtime（Envoy 支持 `envoy.wasm.runtime.wasmtime`） | **已验证升级无效（12.11）**：WAMR 2.4.4/2.4.5/2.4.6 源码与 iwasm 复现仍 `Heap is corrupted, heap migrate failed`（Go wasip1 未导出 `malloc/free/__heap_base/__data_end`，app heap 仍插入线性内存）；Higress 2.1.10/2.1.11 仍 Envoy 1.27.7 + 旧 WAMR，2.2.x 未编 WAMR；上游 `envoyproxy/envoy:1.37.11` 也未编入 WAMR 扩展 | 新镜像+协议/构建链改造；版本强绑定；升级仅解决 CVE，不解决 BigGo 大 Body |
+| E. 插件构建/配置规避 | 避免在 WAMR 插件里分配大对象/正则初始化（bot-detect re2 初始化即崩）；不注册 `ProcessRequestBody/ResponseBody`；控制体量 | 部分验证：key-auth 正常，bot-detect 启动崩，ai-statistics ≥1MiB 崩 | 治标；body 功能受限 |
+| F. 缩减/替换 BigGo | 用 TinyGo（proxy-wasm-go-sdk 已迁移/重建 to `GOOS=wasip1`，tetratelabs 旧库声明不支持官方 Go 编译器）或 Rust/C++ 重写高频大 Body 插件 | 社区有实践；TinyGo 也有 malloc/gc 性能与崩溃报告（proxy-wasm-go-sdk issue #450） | 重写成本；TinyGo 生态维护变化 |
+
+**参考来源**
+
+- WAMR memory tuning：`https://github.com/wasm-micro-runtime/wasm-micro-runtime/blob/main/doc/memory_tune.md`；WAMR heaps blog：`https://bytecodealliance.github.io/wamr.dev/blog/understand-the-wamr-heaps/`
+- WAMR issue #4539（wamrc WASI 符号 ABI 不匹配）：`https://github.com/wasm-micro-runtime/wasm-micro-runtime/issues/4539`
+- Higress 2.1.6 release notes（TinyGo→Go 1.24，PR #2532）；Higress 文档《Developing WASM Plugins with Go》`https://higress.ai/en/docs/latest/user/wasm-go/`
+- Higress 官方 WAMR 文章：`https://www.alibabacloud.com/blog/higresss-new-wasm-runtime-greatly-improves-performance_601025`
+- proxy-wasm-go-sdk issue #450（TinyGo malloc/gc 性能与崩溃）：`https://github.com/tetratelabs/proxy-wasm-go-sdk/issues/450`；SDK 说明：`https://pkg.go.dev/github.com/tetratelabs/proxy-wasm-go-sdk`
+- Envoy wasm runtime 文档（v8/wamr/wasmtime/null）：`https://www.envoyproxy.io/docs/envoy/latest/configuration/other_features/wasm`
+
+**对本项目的结论**
+
+1. `ai-statistics`/`ai-proxy` 这类要读 Body 的 BigGo 插件，在 2.1.9 WAMR 2.0.0 上不可用：走 V8 + buffer 限制，或把 Body 逻辑迁到 ext_proc/golang-filter（已在 12.8 验证内存与延迟优势）。
+2. WAMR AOT 目前只适合简单 header-only 插件（`key-auth` 实测 anon 34.8MB vs V8 104MB、p99 约慢 15–20%、大 Body 透传安全）；插件初始化若触发 `memory.grow`（如 bot-detect 的 re2 初始化）会直接崩，不能按“不看 Body 就不会崩”外推。
+3. 要让 BigGo Body 插件 + WAMR 真正可用：升级 WAMR 2.4.x 已验证无效（12.11）；优先验证“导出 malloc/free / 关闭 app heap”（或 patch WAMR 识别无 `__heap_base` 的 Go 模块）后重测 1MiB/5MiB/20MiB 门槛；同时仍需 pilot 透传 `runtime`/`allow_precompiled`（12.3）。
+
+### 12.11 WAMR 升级验证（2.4.4 / 2.4.5 / 2.4.6）与 key-auth 大 Body 两运行时对比（2026-12-21 补测）
+
+**结论：单独升级 WAMR 不能解决 BigGo（Go wasip1）插件的 ≥1MiB 崩溃。** 根因是 WAMR 的 app heap 布局与 Go 运行时线性内存管理冲突；核对源码与最小复现确认 WAMR 2.4.4/2.4.5/2.4.6 未改这条路径。因此“升级 WAMR 后再做读 Body 插件的 5/10/20MiB 两运行时对比”不成立；仅 header-only 的 `key-auth` 能在两个运行时下完成大 Body 对比（下方已补 p95/p99）。
+
+**升级尝试与可用镜像**
+
+| 镜像/产物 | Envoy / WAMR | 结果 |
+|---|---|---|
+| `gateway:2.1.9`（stock） | Envoy 1.27.7 / WAMR 2.0.0 | AOT 可跑（`wamrc-nowasi` + `--invoke-c-api-import`）；`ai-statistics` ≥1MiB 崩 |
+| `gateway:2.1.10`、`gateway:2.1.11` | Envoy 1.27.7 / 旧 WAMR（仍为 2.0.0 链） | 2.1.11 二进制用 wamrc 2.4.4 产物加载报 `AOT module load failed: unknown binary version`，未升级 WAMR |
+| `gateway:2.2.3` / `gateway:2.2.8` | Envoy 1.36.4 / 1.36.12，无 WAMR | 只有 `null`/`v8`，不能用 |
+| `envoyproxy/envoy:v1.36.4`（上游） | Envoy 1.36.4 / 依赖 WAMR 2.2.0 | 二进制含 runtime 名称字符串，但加载报 `Failed to create Wasm VM using envoy.wasm.runtime.wamr runtime. Envoy was compiled without support for it` |
+| `envoyproxy/envoy:v1.37.11`（上游） | Envoy 1.37.11 / 依赖 WAMR 2.4.4 | 同样未编入 WAMR 扩展 |
+| 自编 Envoy 1.27.7 + WAMR 2.4.x | — | 真实 Envoy 验证唯一路径；需 Bazel 重编 Higress fork Envoy，本机仅剩 ~14G 磁盘，未执行 |
+
+- 结论：现成 Higress/上游镜像都无法直接提供 WAMR 2.4.x；要在真实 Envoy 验证升级，必须重编 Envoy（或在 Envoy 中改编/启用 WAMR 扩展）。
+
+**运行时级最小复现（iwasm 2.0.0 / 2.4.5 / 2.4.6）**
+
+测试模块：同机 `golang:1.26-alpine` 编译的最小 Go wasip1 程序 `/tmp/gotest/alloc.wasm`（连续分配 48 × 256KiB，触发 Go `memory.grow`），解析其导出/内存：
+
+```
+exports: [(0, '_start', 1439), (2, 'memory', 0)]   # 无 malloc/free/__heap_base/__data_end
+memory: initial_pages=38 max_pages=None
+```
+
+- iwasm 以 `WAMR_DISABLE_HW_BOUND_CHECK=1` 构建（与 Envoy 触发 `mem_allocator_migrate` 的构建一致；默认 HW bound check 下 grow 走 mprotect 不迁移，会静默掩盖损坏）。
+- 2.4.6 `--heap-size=1048576` 时布局日志：`page bytes: 65536, init pages: 54, max pages: 65536`、`heap offset: 2490368, heap size: 1047552` —— 原 38 页（2490368B）是 Go 初始内存末尾，WAMR 把 app heap 放在 `[38,53)` 页并把 `memory.size` 扩到 54 页；Go 运行时随后向同一线性内存追加堆并覆盖 app heap。2.0.0/2.4.5 同逻辑。
+
+| 运行时 | 模式 | `--heap-size=64KiB` | `--heap-size=1MiB` | `--heap-size=0` |
+|---|---|---|---|---|
+| WAMR 2.0.0 | interp（fast interp） | rc=2：`[GC_ERROR]Heap is corrupted, heap migrate failed.` + Go `fatal error: out of memory` | 同左 | rc=0，`done total=12 MiB` |
+| WAMR 2.4.5 | interp | 同左 | 同左 | rc=0 |
+| WAMR 2.4.6（最新） | interp | 同左 | 同左 | rc=0 |
+| WAMR 2.4.6 | AOT（wamrc 2.4.6） | rc=139（SIGSEGV） | rc=139 | heap=0 仍 139，说明该最小 iwasm AOT harness 自身还有与 app heap 无关的问题（2.0.0 AOT 同样如此）；本表 AOT 行仅作冒烟参考，app heap 结论以 interp 行为与源码为准 |
+
+源码核对（2.4.4 GitHub 源码 + 2.4.5/2.4.6 本地源码）：
+
+- `wasm_loader.c` 只有在模块**同时导出** `__data_end` 与 `__heap_base` 时才会设置 `aux_heap_base_global_index`；Go 1.26 wasip1 均未导出，因此 `aux_heap_base_global_index == -1`。
+- `wasm_runtime.c` / `aot_runtime.c`（2.4.4/2.4.5/2.4.6）均仍是 `else` 分支「Insert app heap before new page」：`heap_offset = num_bytes_per_page * init_page_count`，并把 `inc_page_count` 加到初始页数；仅当模块导出 `malloc/free` 时才把 `heap_size` 置 0。`ems_kfc.c` 的 `gc_migrate` 校验逻辑无变化。
+- WAMR 2.4.5/2.4.6 release notes 为 AOT 边界/CVE 修复，没有 Go 或 app heap 布局相关修复。**升级到 2.4.x 后，BigGo 插件的大 Body 崩溃仍会复现；升级 WAMR 的收益主要是 CVE 修复（如 2.4.5 的 CVE-2026-54912），不是解除本项目的 WAMR 大 Body 阻塞。**
+
+**修复方向（按改动层级）**
+
+1. 插件层：导出 `malloc/free`（或旧 TinyGo 的 libc malloc 路径），让 WAMR 走 guest allocator 并禁用 app heap；Go 1.24+ 可评估 `//go:wasmexport malloc/free` 包装，但需验证 host 在 guest 回调内重入调用 guest allocator 的安全性。
+2. WAMR/Envoy 层：重编 Envoy + WAMR 2.4.x，并 patch WAMR 识别无 `__heap_base` 的 Go 模块（禁止 app heap 或放到 Go 不可见区域）；或改用 Envoy 的 Wasmtime runtime（需重编并适配 ABI）。
+3. 架构层（当前推荐）：读 Body 的 `ai-statistics`/`ai-proxy` 留在 V8 并限 buffer，Body 观测/统计走 ext_proc（STREAMED）或 golang-filter；WAMR 只承载 header-only 插件。
+
+**key-auth 大 Body 两运行时补测（stock 2.1.9，V8 vs WAMR 2.0.0 AOT）**
+
+同一 `gateway:2.1.9` 镜像、同一 `key-auth` 配置（`root_id: ""`，携带 `apikey: test-key`），每个尺寸 32 请求 / 8 并发 × 2 轮，请求体为 `/tmp/poc/bodies/longctx_{5m,10m,20m}.json`，响应 20 chunk × 256B；结果 `/tmp/poc/bench_big.log`、`/tmp/poc/bench_keyauth_big_{v8,wamr_aot}.json`。
+
+| Body | 运行时 | anon 起点→结束 (MB) | RPS R1/R2 | p50 R1/R2 (ms) | p95 R1/R2 (ms) | p99 R1/R2 (ms) | 失败 |
+|---|---|---:|---|---|---|---|---:|
+| 5 MiB | V8 | 105.5 → 112.1 | 228.5 / 141.6 | 33.8 / 30.0 | 38.9 / 36.5 | 41.5 / 211.2（R2 单点抖动） | 0 |
+| 5 MiB | WAMR AOT | 32.6 → 56.7 | 219.0 / 200.4 | 36.7 / 38.0 | 40.7 / 45.3 | 42.5 / 53.6 | 0 |
+| 10 MiB | V8 | 112.1 → 115.2 | 134.9 / 133.8 | 58.3 / 57.6 | 63.8 / 67.9 | 68.3 / 70.7 | 0 |
+| 10 MiB | WAMR AOT | 56.7 → 63.1 | 132.6 / 135.5 | 57.4 / 57.0 | 69.2 / 64.4 | 73.5 / 65.6 | 0 |
+| 20 MiB | V8 | 115.2 → 117.6 | 77.2 / 71.6 | 104.4 / 109.5 | 110.4 / 125.3 | 120.0 / 133.7 | 0 |
+| 20 MiB | WAMR AOT | 63.1 → 64.0 | 71.0 / 72.7 | 111.2 / 110.3 | 123.6 / 122.3 | 126.7 / 124.5 | 0 |
+
+- ready：V8 172.3ms，WAMR AOT 76.9ms（本次启动）；三个尺寸均 32/32 返回 200。
+- 结论：header-only 插件在大 Body 下两运行时延迟基本同档（20MiB p50 约 105–111ms、p95 约 110–125ms，差异在 10% 内，明显小于 12.8.2 小请求下的 ~15–20% 波动），WAMR anon 仍更低（20MiB 后 64.0MB vs 117.6MB）。但该对比只说明“不读 Body 的插件可用”；`ai-statistics` 这类读 Body 插件在 WAMR 下仍无 5/10/20MiB 数据，升级 2.4.x 也未改变。
+
+---
+
+## 13. Envoy 社区内存治理方案收益矩阵与分场景推荐（2026-12-21 补充）
+
+第 12.4 节定义了 WAMR AOT / golang-filter / ext_proc / Wasm(V8) 的横向压测矩阵。本节把 **Envoy / Istio 社区常用的内存治理与保护机制**一并纳入候选方案，用统一的收益矩阵评估，并给出先验推荐；标注“待压测”的评分在拿到真实数据后校准。
+
+### 13.1 候选方案清单（含社区最佳实践）
+
+| 编号 | 方案 | 作用层次 | 关键做法 | 主要局限 |
+|---|---|---|---|---|
+| S1 | **插件逻辑瘦身 + 作用域收敛** | 插件/配置 | 删除 `ai-statistics` 流式 `answer` 等大体累积属性；请求/响应体上限保护；避免整包 Body 转 string 与全量 Debug 日志；避免每个 AI Route 建一个 route-scoped 插件；能用全局插件 + header/路由条件就不按路由复制 | 需要改插件配置/代码；治标但收益最大、最可控 |
+| S2 | **升级 Higress 2.2.x + VM 重建阈值** | 版本/运行时 | 2.2.0+ 提供 `WithRebuildMaxMemBytes(200MB)` 替代 2.1.9 的 `WithRebuildAfterRequests(1000)`；持续合入 VM 回收/共享队列修复；新版可使用 ext_proc `observability_mode`（Envoy 1.36） | 升级需回归；重建会中断长流；200MB × worker 数 × 插件数仍是上限 |
+| S3 | **WAMR AOT 运行时** | 运行时 | pilot 透传 `vm_config.runtime=envoy.wasm.runtime.wamr` + `allow_precompiled=true`；wamrc 与镜像内 WAMR 版本严格匹配；插件构建链产出 `.aot.wasm` | 2.1.9 镜像可加载 AOT（需去 WASI 符号的 wamrc + `--invoke-c-api-import`），但 WAMR 2.0.0 下 Go wasm 请求体 ≥1MiB 时 app heap 损坏：AOT 致 Envoy SIGSEGV 139、JIT 返回 503（见 12.2）；2.2.3 Envoy 未编 WAMR |
+| S4 | **golang-filter `.so`** | 进程内替代 | 用原生 Go 写轻量 filter（请求头开关、MCP 长连接、特定上游选择等），走 Envoy 原生 Go filter，避开 V8 线性内存和每 CR 每 worker VM 放大 | 共享 Envoy 进程，Go 堆泄漏直接推高 Envoy RSS；需重编网关镜像、EnvoyFilter 下发、无 WasmPlugin 热更新 |
+| S5 | **ext_proc 外置观测/统计/审计服务** | 独立进程 | 只读观测下沉到独立 Go 服务，增量解析 SSE/JSON，独立扩缩容与内存限制；高版本 Envoy 用 `observability_mode`，低版本用采样/合并 chunk + 严格超时与队列上限 | 2.1.9 Envoy 1.27 无 `observability_mode`，阻塞式 ext_proc 增加每 chunk 往返延迟；需新增服务、HA 与 gRPC 流控 |
+| S6 | **Envoy Overload Manager + 资源保护** | 进程/连接保护 | 配置 heap / 连接数等 resource monitor，触发 `shrink_heap`、`disable_http_keepalive`、`stop_accepting_requests`；结合容器 memory limit、connection/stream 上限，防止单 Pod 拖垮节点 | 是“防 OOM/防扩散”的保险丝，不归还已占用的 Wasm 线性内存；`fixed_heap` 未必覆盖 Wasm 线性内存/外部分配，需验证 |
+| S7 | **连接与缓冲护栏** | Envoy 配置 | `per_connection_buffer_limit_bytes`、HCM/route `stream_idle_timeout`、`max_stream_duration`、`max_request_headers_kb`、上游 circuit breakers（max_connections/pending/requests/retries）、HTTP/2 `max_concurrent_streams`；对长 SSE 设最大连接时长与并发上限，避免旧代 VM 被长连接长期钉住 | 过严会伤害长 SSE 业务；需按业务 SLO 调参 |
+| S8 | **运行时修补/插件 SDK 升级** | 代码/工具链 | 升级 TinyGo / proxy-wasm-go-sdk 获取 GC 修复；规范清理全局 map/slice；控制大 Body/SSE 缓冲；高吞吐核心插件评估 Rust/C++ 重写；用 `strings.Builder` 等避免 O(n²) 拼接 | 需要研发投入和回归；不能解决线性内存“只扩不缩”的物理限制 |
+| S9 | **进程/池隔离 + 内存兜底回收** | 部署/运维 | 重观测插件单独一套 gateway 部署/节点池（或独立 process 外置）；Pod memory limit；cgroup `memory.high`/`memory.reclaim` 只回收文件页；基于 RSS 斜率与 active/created 指标分批滚动重启（preStop 排空长连接） | cgroup/page cache 回收对 Wasm 匿名内存无效；滚动重启只能止血，且中断长连接；分池增加资源成本 |
+| S10 | **共享 VM / 降低 worker 数 / 配置减重** | 运行时配置 | 同构插件尽量共享 VM（核对 `vm_id`/共享机制）；降低 Envoy `--concurrency` 减少每 worker 一份 VM（换取吞吐）；精简插件配置体积和匹配规则数量；关闭不必要的 o11y 文件日志缓冲 | 降 worker 影响吞吐；共享 VM 需确认 Higress/Envoy 版本行为；大配置在每 VM 的复制放大仍存在 |
+
+**社区来源与适用性说明**
+
+- **Overload Manager**：Envoy 官方文档推荐用 overload manager 在资源高水位主动降级（`shrink_heap`、`disable_http_keepalive`、`stop_accepting_requests`），Istio 生态也常通过 bootstrap/EnvoyFilter 注入；Higress chart 支持 `ISTIO_BOOTSTRAP_OVERRIDE` 自定义 bootstrap，可在测试环境验证 `overload_manager` 配置是否被 1.27 接受。
+- **连接/缓冲护栏**：Envoy 社区长期建议显式设置 `per_connection_buffer_limit_bytes`、circuit breakers、stream idle timeout 与 HTTP/2 并发上限，防止慢连接和大 Body 把内存打高；具体数值需压测确定。
+- **VM 重建与 SDK**：Higress 社区在 2.2.x 将按请求数重建改为按内存阈值重建；上游 issue（#5563、#2733、#5349 等）指向插件 SSE 累积与字符串拼接、长连接持有旧 VM 等问题，对应 S1/S8/S2。
+- **运行时分流**：WAMR AOT 是第 12 节的实测项；golang-filter 与 ext_proc 分别对应第 4、5 节的进程内/进程外替代路线。
+- **需在 2.1.9 实测确认**：`overload_manager` 在 1.27 镜像中的可用 resource monitor/action 名称、`fixed_heap` 对 Wasm 内存的覆盖程度、`ISTIO_BOOTSTRAP_OVERRIDE` 注入方式；`vm_id` 共享行为；降 `--concurrency` 对 P99 吞吐的影响。
+
+### 13.2 收益矩阵（先验评分，压测后校准）
+
+评分定义：**5 = 收益/匹配度最高，1 = 最低**；“2.1.9 可落地”按“无需改网关镜像/控制面”为“直接”，需要配置/插件升级为“配置级”，需要改代码/重编镜像为“改造级”，当前实测阻塞为“阻塞”。
+
+| 方案 | 内存遗留治理收益 | 长 SSE 病态 | 大 Body 病态 | 请求延迟影响（5=最小） | 2.1.9 可落地 | 改造/运维成本（5=最低） | 主要风险 |
+|---|---:|---:|---:|---:|---|---:|---|
+| S1 插件瘦身 + 作用域收敛 | 5 | 5 | 4 | 5 | 直接/配置级 | 5 | 需要改插件配置，功能字段取舍需业务确认 |
+| S2 升级 2.2.x + VM 重建阈值 | 4 | 4 | 3 | 4 | 配置级（升级） | 4 | 重建中断长流；200MB 阈值仍放大；升级回归 |
+| S3 WAMR AOT | 5（预估） | 4（预估） | 3（预估） | 4（待测） | **阻塞**（需 pilot 透传 + patch WAMR app heap/Go 兼容） | 2 | Go wasm 未导出 malloc/free/`__heap_base`，≥1MiB 崩（AOT 致 Envoy 139，JIT 503）；升级 WAMR 2.4.4/2.4.5/2.4.6 已验证无效（12.11）；JIT 启动 >3.5 分钟；wamrc 版本强绑定；线性内存仍只扩不缩 |
+| S4 golang-filter `.so` | 3 | 4 | 3 | 5 | 改造级（重编镜像） | 2 | 共享 Envoy 进程，Go 堆峰值/泄漏直接抬 RSS；不热更新；不适合整包 ai-proxy |
+| S5 ext_proc 观测/统计/审计 | 5（对观测插件） | 4 | 4 | 2（2.1.9 阻塞式）/ 4（2.2.3+ observability_mode） | 改造级（2.1.9 高代价） | 3 | 多一跳延迟/吞吐；gRPC 队列与超时治理；1.27 无 observability_mode |
+| S6 Overload Manager + 资源保护 | 2（保险丝，不回收） | 3 | 3 | 4 | 配置级（需验证） | 4 | 只能防止 OOM 扩散；`fixed_heap` 未必覆盖 Wasm 线性内存；误触发会降级 |
+| S7 连接/缓冲护栏 | 3 | 4 | 4 | 3 | 配置级 | 4 | 阈值过严影响长 SSE 业务；需按路由精细调参 |
+| S8 SDK/运行时修补 + Rust 重写 | 4 | 4 | 4 | 5 | 改造级 | 3 | 研发周期与回归成本；线性内存不收缩物理规律不变 |
+| S9 分池隔离 + 内存兜底回收/滚动重启 | 3 | 3 | 2 | 3 | 直接/运维级 | 3 | 不解决泄漏本身；重启中断连接；分池增加资源成本；page cache 回收对匿名内存无效 |
+| S10 共享 VM / 降 worker / 配置减重 | 3 | 3 | 2 | 2（降 worker 影响吞吐） | 配置级/需验证 | 4 | 降 worker 影响吞吐；共享 VM 行为与版本相关；减少 VM 副本但不解决单 VM 泄漏 |
+
+**评分结论（先验）**
+
+1. **单项收益最高且最容易落地的是 S1 + S2**：先把“大 Body / SSE 累积 / 每路由重复 VM”这三个乘法项降下来，再升级到 2.2.x 获得按内存阈值重建和回收修复。
+2. **S3 WAMR AOT 是潜力项，不是当前可交付项**：根因已澄清（不是缺 C API 符号，而是 wamrc WASI 符号 ABI + WAMR app heap 与 Go wasm 大 Body 冲突；升级 WAMR 2.4.4/2.4.5/2.4.6 无效，见 12.11），当前被 ≥1MiB 请求体崩溃和 JIT/AOT 启动开销卡住，必须通过 patch/构建链改造 + bench 证明“RSS/长 SSE/大 Body 下降 + 延迟/启动不退化”后才推荐。
+3. **S5 ext_proc 是 `ai-statistics` 类只读观测的长期最优解**，但 2.1.9（Envoy 1.27 阻塞式 ext_proc）不适合直接承载高 QPS SSE 全量统计，应优先配合 2.2.3+ / Envoy 1.36 的 `observability_mode` 或采样。
+4. **S4 golang-filter 是“窄功能替换”而非通用替代**：适合请求头开关、自定义上游选择、MCP 长连接等；若用于 `ai-statistics` 需单独压测其 Go 堆与 Envoy RSS 的关系，且它共享 Envoy 进程，必须叠加 S6/S7/S9 防护。
+5. **S6/S7/S9 是护栏层**：不能归还已分配的 Wasm 线性内存，但能避免单 Pod 膨胀拖垮节点、控制病态输入和长连接把旧代 VM 钉住；应作为所有方案的共同底座。
+
+**2026-12-21 POC 后校准备注（详见 12.7）**
+
+- **S1 已实测验证为第一收益项**：同一 V8 下 slim（仅请求头）anon 峰值 421MB、p50 1.4s；append（流式累积 answer）峰值 1161MB、p50 3.0s，且静置不回落。先去掉流式累积属性的收益远大于更换运行时。
+- **S3 仍不可交付**：stock 2.1.9 即可跑 WAMR AOT（`wamrc-nowasi` + `--invoke-c-api-import`），但 WAMR 2.0.0 下 `ai-statistics`（Go wasm）请求体 ≥1MiB 即触发 app heap 损坏：AOT 整进程 SIGSEGV 139、JIT trap 503；JIT 启动 6.3MB 模块 >3.5 分钟未就绪。维持“阻塞”，不进入压测/生产灰度。
+- **S4 golang-filter 的运行时优势成立**：同等负载下 Envoy anon 35.8MB、p50 1.3–1.4s，接近 V8 slim 且远低于 V8 内存；但 POC 只做字节计数，完整解析/token 统计与 Go 堆峰值仍需实测，“窄功能替代”定位不变。
+- **S5 ext_proc 可行性成立，延迟结论保留**：Envoy 42.3MB + 服务进程 RSS 25.5MB，fail-open 已验证；1.27 阻塞式 STREAMED 在 48 并发 × 1200 chunk 下放宽 `message_timeout=5s` 后 0 失败。但 POC 解析轻量、单机 mock 掩盖延迟差异，完整功能与高 QPS 下的 gRPC 往返成本仍需在真实环境验证；长期最优仍是 2.2.3+ `observability_mode` 或采样。
+- **S6 Overload Manager 的作用边界已确认**：`fixed_heap` 在 Envoy 1.27 可配置，但容器 anon 956MB 时 pressure 仅 17、actions 全未触发，不能覆盖 Wasm 线性内存；必须配合容器 memory limit、cgroup/RSS 监控与分批滚动替换，并明确其为保险丝而非回收机制。
+- **S9 两类内存需分开看**：access log 产生的 cgroup `file` 页缓存（本轮 ~4.5MB）属于可回收文件页，可作为 page cache 归还问题的独立治理项；Wasm 线性内存计入 `anon`，page cache 回收对其无效。
+
+- **长上下文大 Body 补充（12.8）**：20MiB mock LLM 请求体下，V8 `ai-proxy` anon +1.4GB、p50 0.85–1.69s，`ai-statistics` slim/append +384/+622MB 且静置不回落；`ext_proc`/golang-filter 仅 +52/+31MB。说明即使去掉流式 `answer`，只要插件注册 `ProcessRequestBody` 并设置 100MB buffer，大 Body 仍是 V8 内存放大器，S1 必须同时限制请求/响应体上限或改为流式解析。
+
+### 13.3 最终推荐（分阶段）
+
+**总体推荐路线：S1（立即）→ S2（短期升级）→ 护栏层 S6/S7/S9（同步）→ S5 + 轻量 Wasm/Go filter 拆分（中期）→ S3（WAMR AOT 修复后按 bench 决定是否替换 V8）。**
+
+**阶段 0：2.1.9 立即止血（不改网关代码）**
+
+1. 删掉 `ai-statistics` 的流式 `answer` 与不必要的大字段，保留 token/耗时 metrics；非必需 Q&A 日志的路由关闭 route-scoped `ai-statistics`。
+2. 给 `ai-proxy` / `ai-statistics` 设置请求/响应体上限；关闭全量 Debug Body 日志；对 `ai-proxy` 的 `[]byte→string→[]byte` 热点做代码修补或降低触发路径。
+3. 减少 route-scoped WasmPlugin 数量，能全局+条件匹配就不要每路由复制；核对是否存在重复 `ai-proxy`/`ai-statistics` CR。
+4. 给 gateway Pod 设置明确 memory request/limit；配置 Overload Manager + 连接/缓冲护栏（先按测试环境验证 1.27 配置语法）；监控 `wasm.envoy.wasm.runtime.v8.active/created`、插件内存、`wasm_fail_stream`、RSS 斜率，配合 preStop 排空长连接做分批滚动重启。
+5. 观测插件设 `failStrategy: FAIL_OPEN`，避免观测 VM 故障拖垮业务。
+
+**阶段 1：升级到 2.2.x（优先 2.2.3+ / 2.2.8）**
+
+- 获得 `WithRebuildMaxMemBytes(200MB)`、VM 回收/共享队列修复、Envoy 1.36 与 ext_proc `observability_mode`；
+- 继续保留阶段 0 的插件瘦身与护栏配置；升级后按 12.4 重跑压测基线。
+
+**阶段 2：架构拆分（基于最新版本）**
+
+- `ai-statistics` / 审计 / 统计：迁移到 ext_proc 独立服务；Wasm/Go filter 只保留请求头路由与开关判定；
+- `ai-proxy`：核心请求路径继续留在 Wasm（V8，或 WAMR AOT 通过 bench 后按路由灰度替换），不整包迁到 Go filter/ext_proc；
+- WAMR AOT：先完成 pilot 透传（第 12.3 节）并 patch WAMR 对无 `__heap_base` Go 模块的 app heap 布局（单纯升级 2.4.x 无效，第 12.11 节），按 12.4 压测矩阵与 V8 对比，设定“内存遗留下降 ≥ 阈值且 P99/启动无明显退化”才扩大灰度。
+
+### 13.4 分场景推荐
+
+| 场景 | 推荐组合 | 不建议/注意事项 |
+|---|---|---|
+| **短期无法升级、不能改镜像（2.1.9 现状）** | S1 + S6 + S7 + S9；观测插件 FAIL_OPEN；RSS 斜率驱动分批滚动替换 | 不要指望 `memory.reclaim`/page cache 回收解决 Wasm 线性内存；WAMR AOT 对 Go wasm 大 Body 会崩（12.2） |
+| **可升级到 2.2.x 及以上** | S2 + S1 + S5（`observability_mode`）+ S6/S7；按 12.4 压测验收 | 仍要限制 body/SSE 与并发；升级不等同于消除线性内存只扩不缩 |
+| **高吞吐、低延迟的 AI 推理核心路径（`ai-proxy`）** | 保留 Wasm（优先 V8；AOT 待 bench）+ S1/S8 代码修补 + S7 长连接/并发护栏；非核心统计异步外置 ext_proc | 不要把 `ai-proxy` 整包改写成 Go filter；ext_proc 只做旁路，避免阻塞关键路径 |
+| **强审计、Q&A 统计、成本核算（`ai-statistics`）** | S5 ext_proc 独立服务（2.2.3+ 优先 `observability_mode`；1.27 先采样/chunk 合并 + fail-open）；前置轻量 Wasm 开关 | 不要在 Wasm 里累积整段 SSE/大 Body；不要让 ext_proc 故障反压业务 |
+| **长 SSE、长连接为主、插件配置更新频繁** | S1 + S7 + S2（VM 回收修复）+ S6；限制单连接时长与并发，旧代 VM 排空 | 重点观察旧 VM 被长连接持有、`created` 增长和 `wasm_fail_stream` |
+| **能重编网关镜像，且有进程内窄功能需求** | S4 golang-filter 用于请求头开关/上游选择/MCP 等窄功能；配合 S6/S9 限制共享进程内存 | 不用于整包 `ai-proxy`；必须评估 Go 堆对 Envoy RSS 的影响 |
+| **准备评估 WAMR AOT** | 先修 pilot 透传并 patch WAMR 对 Go wasm 的 app heap 冲突（升级 2.4.x 无效），再按 12.4 对比 V8 的 RSS、长 SSE、启动、P99 | 2.1.9 可加载 AOT（需 `wamrc-nowasi` + `--invoke-c-api-import`），但 ≥1MiB 请求体崩溃；JIT 启动 >3.5 分钟，AOT 收益未经实测不预承诺 |
+| **想用 ext_proc `observability_mode` 但不升级控制面** | 自定义 gateway 镜像只替换 Envoy 为 1.36.x Higress 构建（见 12.9），灰度验证 xDS 兼容性 | 非官方支持组合；2.2.3 Envoy 不含 WAMR；注意 squash/tracer 差异与 NACK |
+
+### 13.5 压测验证与决策门槛（将 13.2 校准为实测矩阵）
+
+1. 按 12.4 场景分别采集：空闲 10/30 分钟 RSS 回落、长 SSE 线性内存/堆曲线、大 Body 峰值与 413/OOM、配置抖动 `created/rebuild`、ext_proc 延迟与失败、启动就绪时间。
+2. 对每个候选方案（V8、WAMR AOT、Go filter、ext_proc）输出同一张“收益-成本”表，核心判定量：
+   - 内存遗留：压测后 RSS 相对基线回落比例、峰值是否随重复轮次单调上升；
+   - 病态保护：长 SSE/大 Body/配置抖动下是否触发 `wasm_fail_stream`/OOM/5xx；
+   - 体验：首 token/P99 延迟、启动就绪时间；
+   - 运维：升级/发布成本、故障隔离与回滚难度。
+3. 推荐阈值（可按 SLO 调整）：S1/S2 必须达成“空闲 RSS 回落 + 无插件导致的 5xx”；S5 必须在 `observability_mode` 或抽样模式下满足业务延迟 SLO 且故障 fail-open；S3 只有在内存遗留指标显著优于 V8 且启动/P99 不退化时才进入生产灰度；S4 只在窄功能上以内存隔离/护栏达标为前提推广。
+
+**12.7 POC 对 13.5 门槛的当前进度**：已完成单机同负载对比与 ext_proc fail-open、Overload Manager 配置/触发验证；“长稳 30 分钟、10–30 分钟静置回落、配置抖动、多路由放大、大 Body、完整解析语义与真实高并发延迟”仍为未验证项，需在生产同构环境按 12.4/13.5 补跑后再把先验评分转成最终生产决策。
