@@ -5,7 +5,7 @@
 > 状态: 已完成真实 NFSv4.2 实验验证（原型 + 压测 + 崩溃/生命周期 + 功能矩阵 + 规模/内存/策略闭环）；WebDAV、S3、L3 DaemonSet 为设计路线，尚未实测
 > 范围: 以 OpenClaw 新版本（2026.11.x 的 SQLite 状态层）为原型对象，回答三件事：1）NFS PVC 上的真实性能热点是什么；2）哪些优化方向值得做，实测收益与代价各多少；3）不同部署场景下推荐哪条技术组合路线，长期数据增长与高密度节点如何控制成本
 > 证据: OpenClaw 源码与社区 issue（`D:\tmp\research\openclaw_*.ts`、`issue-*.md`）、liustack 文档（`liustack_docs_*.md`）、DuckDB 文档（`duckdb_*.md`）、WSL 真实 NFS 实验证据（`D:\tmp\research\*.json` / `*.log`）、原型源码（`D:\tmp\nfslab\hotstore\*.mjs`、`D:\tmp\nfslab\hotstore_ext.c`、`D:\tmp\nfslab\run_in_lab.sh`）
-> 关联: [workerd 及同类开源项目 SQLite 非本地 PVC I/O 优化调研](./workerd-and-similar-oss-sqlite-nonlocal-pvc-io-optimization.md)、[高密度 Agent 沙箱工作区存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)、[Rivet OpenOrange 存储一致性拆解](./rivet-openorange-storage-consistency-and-nfs-iscsi-abstraction.md)、[Agent 沙箱持久化方案原型与 LayerFS 评估](./agent-sandbox-persistence-prototypes-and-layerfs-evaluation.md)
+> 关联: [OpenClaw 2026.9.9 在 NFS PVC 上的性能瓶颈与 sqlite-netvfs 优化可行性调研](./openclaw-2026.9.9-nfs-pvc-bottleneck-and-sqlite-netvfs-evaluation.md)、[workerd 及同类开源项目 SQLite 非本地 PVC I/O 优化调研](./workerd-and-similar-oss-sqlite-nonlocal-pvc-io-optimization.md)、[高密度 Agent 沙箱工作区存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)、[Rivet OpenOrange 存储一致性拆解](./rivet-openorange-storage-consistency-and-nfs-iscsi-abstraction.md)、[Agent 沙箱持久化方案原型与 LayerFS 评估](./agent-sandbox-persistence-prototypes-and-layerfs-evaluation.md)
 
 ---
 
