@@ -5,7 +5,7 @@
 > 状态: 调研稿 + 设计评估（未实现、未实测）；下一步：按第 4 节在 k3s 环境验证（待执行）
 > 范围: 整理 [gaocegege 博文](https://gaocegege.com/Blog/genai/fly-sprites) 与 Fly.io 一手资料中的 Sprites 2.0 设计；核对 SBD 的 NBD 是否经由 FUSE 提供；评估在 Kubernetes 上用 Apache OpenDAL 搭建同类“对象存储 + 本地缓存 + NBD 块设备 + 快照/Fork”的可行性
 > 证据: 阅读 Fly.io 三篇原文（[The Design & Implementation of Sprites](https://fly.io/blog/design-and-implementation/)、[SBD: We Have a Filesystem at Home](https://fly.io/blog/sprites-block-device/)、[Sprites 2.0](https://fly.io/blog/sprites-2/)）、Sprites 文档（disks / checkpoints / lifecycle / maintenance / overview）、OpenDAL 0.60 文档与仓库 issue、ZeroFS / csi-s3 / s3backer 仓库、Kubernetes 与 Linux 内核文档；未读 SBD 源码（未开源），未做原型与性能实测
-> 关联: [microVM 快照成本与持久化](./substrate-microvm-snapshot-cost-and-persistence-design.md)、[Agent 沙箱持久化原型与 LayerFS 评估](./agent-sandbox-persistence-prototypes-and-layerfs-evaluation.md)、[高密度 Agent 沙箱工作区存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)、[Rivet OpenOrange 存储一致性](./rivet-openorange-storage-consistency-and-nfs-iscsi-abstraction.md)
+> 关联: [microVM 快照成本与持久化](./substrate-microvm-snapshot-cost-and-persistence-design.md)、[Agent 沙箱持久化原型与 LayerFS 评估](./agent-sandbox-persistence-prototypes-and-layerfs-evaluation.md)、[高密度 Agent 沙箱工作区存储设计](./agent-sandbox-workspace-storage-fuse-sqlite-group-commit.md)、[Rivet OpenOrange 存储一致性](./rivet-openorange-storage-consistency-and-nfs-iscsi-abstraction.md)、[个人开发者低成本验证 CRI/CSI 方案](./cri-csi-low-cost-validation-for-individual-developers.md)
 
 ---
 
@@ -388,7 +388,7 @@ PoC 至少要覆盖的验证项：
 
 ### 4.1 结论与边界
 
-可以在 k3s 上验证，且 k3s/自建节点通常比托管 K8s 更适合：节点内核可控，可加载 `nbd` 并运行 privileged CSI node plugin；控制面使用标准 CSI、VolumeSnapshot、`ReadWriteOncePod`。验证分两层：**单节点**（WSL2 或 k3d）证明 NBD、ext4、CSI、快照和崩溃恢复路径；**多节点 Linux VM** 才能验证节点分区下的旧写者 fencing、真实故障切换与隔离。k3d 多个“节点”共享同一个宿主内核和全局 NBD 设备，不能用于 fencing 结论【设计推导】。
+可以在 k3s 上验证，且 k3s/自建节点通常比托管 K8s 更适合：节点内核可控，可加载 `nbd` 并运行 privileged CSI node plugin；控制面使用标准 CSI、VolumeSnapshot、`ReadWriteOncePod`。验证分两层：**单节点**（WSL2 或 k3d）证明 NBD、ext4、CSI、快照和崩溃恢复路径；**多节点 Linux VM** 才能验证节点分区下的旧写者 fencing、真实故障切换与隔离。k3d 多个“节点”共享同一个宿主内核和全局 NBD 设备，不能用于 fencing 结论【设计推导】。个人开发者不搭完整 K8s 时的 CRI/CSI 更低成本验证选项（critest、csi-sanity、单节点 k0s/k3s 等）见 [该文档](./cri-csi-low-cost-validation-for-individual-developers.md)。
 
 ### 4.2 前置条件
 
